@@ -52,6 +52,14 @@ export class Engine {
     return Math.floor(Math.random() * n);
   }
 
+  /**
+   * Снапшот сетки для рендера. Объекты Piece никогда не мутируют (только
+   * заменяются), поэтому достаточно скопировать структуру строк.
+   */
+  private snapshot(): Grid {
+    return this.grid.map((row) => row.slice());
+  }
+
   /** Новая доска без готовых матчей и хотя бы с одним доступным ходом */
   freshBoard(): Grid {
     let g: Grid = [];
@@ -204,14 +212,15 @@ export class Engine {
     const starInvolved = pa.kind === "star" || pb.kind === "star";
     const boltPair = isBolt(pa.kind) && isBolt(pb.kind);
 
+    const preSwapGrid = this.snapshot(); // сетка ДО свапа — для анимации
     this.swap(a, b);
 
     if (!starInvolved && !boltPair && this.matchGroups().length === 0) {
       this.swap(a, b); // откат
-      return { steps: [{ t: "swap", a, b, back: true }], valid: false };
+      return { steps: [{ t: "swap", a, b, back: true, grid: preSwapGrid }], valid: false };
     }
 
-    const steps: Step[] = [{ t: "swap", a, b, back: false }];
+    const steps: Step[] = [{ t: "swap", a, b, back: false, grid: preSwapGrid }];
 
     if (starInvolved) {
       const starPos = pa.kind === "star" ? b : a;
@@ -321,7 +330,7 @@ export class Engine {
     this.processQueue(destroy, [...positions], beams, starBeams, events);
     this.pushDestroy(steps, destroy, beams, starBeams, [], 1, false, events);
     this.applyDestroy(destroy, []);
-    steps.push(this.gravity());
+    steps.push(this.gravity(this.snapshot()));
     this.cascade(steps, null);
   }
 
@@ -362,7 +371,7 @@ export class Engine {
       this.pushDestroy(steps, destroy, beams, starBeams, [], 1, false, events);
     }
     this.applyDestroy(destroy, []);
-    steps.push(this.gravity());
+    steps.push(this.gravity(this.snapshot()));
     this.cascade(steps, null);
   }
 
@@ -386,7 +395,20 @@ export class Engine {
       (destroy.size * 45 + beams.length * 130 + starCells * 70 + (wipe ? destroy.size * 25 : 0)) * combo
     );
     const shake = Math.min(4 + beams.length * 3 + (starBeams.length ? 5 : 0) + (wipe ? 10 : 0), 22);
-    steps.push({ t: "destroy", pops, beams, starBeams, spawns: [...spawns], score, combo, shake, wipe, events });
+    // вызывается ДО applyDestroy — snapshot фиксирует сетку до разрушения
+    steps.push({
+      t: "destroy",
+      pops,
+      beams,
+      starBeams,
+      spawns: [...spawns],
+      score,
+      combo,
+      shake,
+      wipe,
+      events,
+      grid: this.snapshot(),
+    });
   }
 
   private applyDestroy(destroy: Set<number>, spawns: SpawnAt[]): void {
@@ -463,12 +485,12 @@ export class Engine {
 
       this.pushDestroy(steps, destroy, beams, starBeams, spawns, combo, false, events);
       this.applyDestroy(destroy, spawns);
-      steps.push(this.gravity());
+      steps.push(this.gravity(this.snapshot()));
       prefer = null;
     }
   }
 
-  private gravity(): Step {
+  private gravity(preGrid: Grid): Step {
     const drops: Drop[] = [];
     for (let c = 0; c < COLS; c++) {
       let write = ROWS - 1;
@@ -490,7 +512,7 @@ export class Engine {
         drops.push({ id: p.id, color: p.color, kind: p.kind, fromR: r - empty, toR: r, c });
       }
     }
-    return { t: "fall", drops };
+    return { t: "fall", drops, grid: preGrid };
   }
 
   /** Перемешивание, когда ходов не осталось (сохраняет спец-фигуры) */

@@ -38,11 +38,20 @@ import {
 } from "./meta";
 
 // ── типы анимаций ───────────────────────────────────────
+// grid — снапшот доски на момент шага; рендер рисует «живые» фигуры из него,
+// а не из engine.grid (которая уже в финальном состоянии всего каскада).
 type Anim =
-  | { kind: "swap"; a: Cell; b: Cell; back: boolean; vpA: Piece; vpB: Piece; t0: number; dur: number }
-  | { kind: "die"; t0: number; dur: number; pops: Pop[]; spawns: { r: number; c: number; color: number; kind: Kind }[] }
-  | { kind: "fall"; t0: number; dur: number; drops: Drop[] }
-  | { kind: "shuffle"; t0: number; dur: number; from: Map<number, { r: number; c: number }> };
+  | { kind: "swap"; a: Cell; b: Cell; back: boolean; vpA: Piece; vpB: Piece; t0: number; dur: number; grid: Grid }
+  | {
+      kind: "die";
+      t0: number;
+      dur: number;
+      pops: Pop[];
+      spawns: { r: number; c: number; color: number; kind: Kind }[];
+      grid: Grid;
+    }
+  | { kind: "fall"; t0: number; dur: number; drops: Drop[]; grid: Grid }
+  | { kind: "shuffle"; t0: number; dur: number; from: Map<number, { r: number; c: number }>; grid: Grid };
 
 interface Particle {
   x: number;
@@ -105,13 +114,15 @@ export interface RunEnd {
   score: number;
   won: boolean;
   coins: number;
-  quest: Quest;
+  quests: Quest[];
+  questsDone: number;
   exotics: ExoticEntry[];
 }
 
 interface Props {
   run: RunInfo;
-  quest: Quest;
+  quests: Quest[];
+  questsDone: number;
   coinMultiplier: number;
   muted: boolean;
   onToggleMute: () => void;
@@ -133,7 +144,8 @@ const EXOTIC_REWARDS = {
 
 export default function MatchGame({
   run,
-  quest: initialQuest,
+  quests: initialQuests,
+  questsDone: initialQuestsDone,
   coinMultiplier,
   muted,
   onToggleMute,
@@ -147,7 +159,7 @@ export default function MatchGame({
   const [scoreUi, setScoreUi] = useState(0);
   const [movesUi, setMovesUi] = useState(run.moves);
   const [coinsUi, setCoinsUi] = useState(0);
-  const [questUi, setQuestUi] = useState<Quest>(initialQuest);
+  const [questUi, setQuestUi] = useState<Quest[]>(initialQuests);
   const [paused, setPaused] = useState(false);
   const [result, setResult] = useState<RunEnd | null>(null);
   const [promoToast, setPromoToast] = useState(run.bonusMoves > 0);
@@ -176,11 +188,13 @@ export default function MatchGame({
     lastInputWasSwap: false,
     dead: false,
     prevGrid: null as Grid | null,
+    targetHit: false, // цель взята — играем дальше, заход не обрывается
     // экономика
     coins: 0,
     mult: coinMultiplier,
     lastInterval: 0,
-    quest: { ...initialQuest },
+    quests: initialQuests.map((q) => ({ ...q })),
+    questsDone: initialQuestsDone,
     swapEvents: [] as EngineEvent[],
     swapMaxDestroy: 0,
     swapMaxCombo: 0,
@@ -329,7 +343,14 @@ export default function MatchGame({
     sfx.unlock();
     if (won) sfx.win();
     else sfx.lose();
-    s.pendingResult = { score: s.score, won, coins, quest: { ...s.quest }, exotics: [...s.exoticsRun] };
+    s.pendingResult = {
+      score: s.score,
+      won,
+      coins,
+      quests: s.quests.map((q) => ({ ...q })),
+      questsDone: s.questsDone,
+      exotics: [...s.exoticsRun],
+    };
     setTimeout(() => setResult(s.pendingResult), 950);
   };
 
@@ -344,18 +365,20 @@ export default function MatchGame({
     const s = st.current;
     const now = performance.now();
     if (step.t === "swap") {
-      const pa = s.engine.grid[step.a.r][step.a.c];
-      const pb = s.engine.grid[step.b.r][step.b.c];
+      const g = step.grid;
+      const pa = g[step.a.r][step.a.c];
+      const pb = g[step.b.r][step.b.c];
       if (!pa || !pb) return;
       s.anim = {
         kind: "swap",
         a: step.a,
         b: step.b,
         back: step.back,
-        vpA: step.back ? pb : pa,
-        vpB: step.back ? pa : pb,
+        vpA: pa,
+        vpB: pb,
         t0: now,
         dur: step.back ? 170 : 150,
+        grid: step.grid,
       };
       return;
     }
@@ -404,23 +427,52 @@ export default function MatchGame({
         sfx.coin();
       }
 
-      // задание: разбить фигуры нужного цвета
-      let q = s.quest;
-      const hit = step.pops.filter((p) => p.color === q.color).length;
-      if (hit > 0) {
-        const progress = Math.min(q.goal, q.progress + hit);
-        if (progress >= q.goal) {
-          const reward = questReward(q.tier);
-          const gained = addCoins(reward);
-          sfx.quest();
-          addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2) - 1, "ЗАДАНИЕ ВЫПОЛНЕНО!", "#3ce06c", Math.round(s.cell * 0.44), true);
-          addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2), `+${gained} МОНЕТ`, "#ffb424", Math.round(s.cell * 0.38), true);
-          q = makeQuest(q.tier + 1, q.color);
-        } else {
-          q = { ...q, progress };
+      // задания: разбить фигуры нужных цветов (несколько одновременно)
+      {
+        const counts = new Map<number, number>();
+        step.pops.forEach((p) => counts.set(p.color, (counts.get(p.color) ?? 0) + 1));
+        let changed = false;
+        let completedCount = 0;
+        const qs = s.quests.map((q) => {
+          const hit = counts.get(q.color) ?? 0;
+          if (hit <= 0 || q.progress >= q.goal) return q;
+          changed = true;
+          const progress = Math.min(q.goal, q.progress + hit);
+          return { ...q, progress };
+        });
+        // завершённые задания — награда и замена на новое (другой цвет)
+        for (let i = 0; i < qs.length; i++) {
+          const q = qs[i];
+          if (q.progress >= q.goal) {
+            const reward = questReward(q.tier);
+            const gained = addCoins(reward);
+            completedCount++;
+            s.questsDone += 1;
+            sfx.quest();
+            addFloat(
+              Math.floor(ROWS / 2),
+              Math.floor(COLS / 2) - 1 - (completedCount - 1),
+              "ЗАДАНИЕ ВЫПОЛНЕНО!",
+              "#3ce06c",
+              Math.round(s.cell * 0.42),
+              true
+            );
+            addFloat(
+              Math.floor(ROWS / 2),
+              Math.floor(COLS / 2) - (completedCount - 1) * 0.6,
+              `+${gained} МОНЕТ`,
+              "#ffb424",
+              Math.round(s.cell * 0.36),
+              true
+            );
+            const usedColors = qs.filter((_, j) => j !== i).map((x) => x.color);
+            qs[i] = makeQuest(s.questsDone, usedColors);
+          }
         }
-        s.quest = q;
-        setQuestUi(q);
+        if (changed) {
+          s.quests = qs;
+          setQuestUi(qs.map((q) => ({ ...q })));
+        }
       }
 
       // экзотика: копим события хода
@@ -471,18 +523,18 @@ export default function MatchGame({
       }
 
       s.shake = Math.max(s.shake, step.shake);
-      s.anim = { kind: "die", t0: now + 40, dur: 230, pops: step.pops, spawns: step.spawns };
+      s.anim = { kind: "die", t0: now + 40, dur: 230, pops: step.pops, spawns: step.spawns, grid: step.grid };
       return;
     }
     if (step.t === "fall") {
-      s.anim = { kind: "fall", t0: now, dur: 240, drops: step.drops };
+      s.anim = { kind: "fall", t0: now, dur: 240, drops: step.drops, grid: step.grid };
       return;
     }
     if (step.t === "shuffle") {
       const from = new Map<number, { r: number; c: number }>();
       s.prevGrid?.forEach((row, r) => row.forEach((p, c) => p && from.set(p.id, { r, c })));
       s.prevGrid = null;
-      s.anim = { kind: "shuffle", t0: now, dur: 420, from };
+      s.anim = { kind: "shuffle", t0: now, dur: 420, from, grid: step.grid };
       addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2), "НЕТ ХОДОВ — ПЕРЕМЕШИВАЕМ", "#3fa9ff", Math.round(s.cell * 0.38), true);
       sfx.shuffle();
     }
@@ -660,12 +712,21 @@ export default function MatchGame({
           if (!s.queue.length && s.lastInputWasSwap) {
             s.lastInputWasSwap = false;
             evalSwapEvents();
+
+            // цель взята — празднуем один раз, но заход НЕ обрывается:
+            // играем дальше, пока не кончатся ходы, и копим очки/монеты.
+            if (!s.targetHit && s.score >= run.target) {
+              s.targetHit = true;
+              sfx.goal();
+              addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2) - 1, "ЦЕЛЬ ВЗЯТА!", "#3ce06c", Math.round(s.cell * 0.5), true);
+              addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2), "играем дальше", "#8b97c9", Math.round(s.cell * 0.3), true);
+              for (let i = 0; i < 4; i++) burst(Math.random() * ROWS, Math.random() * COLS, "#3ce06c", 12, 4);
+            }
+
             if (!s.engine.hasMoves() && !s.finished) {
               s.queue.push(s.engine.shuffleBoard());
-            } else if (s.score >= run.target && !s.finished) {
-              endRun(true);
             } else if (s.movesLeft <= 0 && !s.finished) {
-              endRun(false);
+              endRun(s.score >= run.target);
             }
           }
         }
@@ -712,7 +773,11 @@ export default function MatchGame({
         }
       }
 
-      // собираем позиции фигур
+      // «Живая» сетка для текущего кадра: снапшот шага либо финальная сетка.
+      // Это фикс бага «фигуры меняют цвет»: рендер больше не смотрит на
+      // engine.grid (всегда финальную) посреди анимации ранних шагов каскада.
+      const aliveGrid: Grid = s.anim ? s.anim.grid : s.engine.grid;
+
       const posMap = new Map<number, { x: number; y: number }>();
       const dieMap = new Map<number, { p: Pop; k: number }>();
       const scaleMap = new Map<number, number>();
@@ -727,12 +792,20 @@ export default function MatchGame({
         swapPos = new Map();
         swapPos.set(anim.vpA.id, { x: lerp(aP.x, bP.x, e), y: lerp(aP.y, bP.y, e) });
         swapPos.set(anim.vpB.id, { x: lerp(bP.x, aP.x, e), y: lerp(bP.y, aP.y, e) });
+        // остальные фигуры — из снапшота до свапа
+        aliveGrid.forEach((row, r) =>
+          row.forEach((p, c) => {
+            if (p && p.id !== anim.vpA.id && p.id !== anim.vpB.id) {
+              posMap.set(p.id, { x: c * s.cell + s.cell / 2, y: r * s.cell + s.cell / 2 });
+            }
+          })
+        );
       } else if (s.anim?.kind === "fall") {
         const anim = s.anim;
         const t = clamp((now - anim.t0) / anim.dur, 0, 1);
         const e = easeInQuad(t);
         const dropAt = new Map(anim.drops.map((d) => [d.id, d]));
-        s.engine.grid.forEach((row, r) =>
+        aliveGrid.forEach((row, r) =>
           row.forEach((p, c) => {
             if (!p) return;
             const d = dropAt.get(p.id);
@@ -750,23 +823,34 @@ export default function MatchGame({
         const anim = s.anim;
         const t = clamp((now - anim.t0) / anim.dur, 0, 1);
         const e = easeOutBack(t);
-        s.engine.grid.forEach((row, r) =>
+        const dyingKeys = new Set(anim.pops.map((p) => p.r * COLS + p.c));
+        const spawnKeys = new Set(anim.spawns.map((sp) => sp.r * COLS + sp.c));
+        // живые фигуры из снапшота до разрушения, кроме умирающих и клеток спавна
+        aliveGrid.forEach((row, r) =>
           row.forEach((p, c) => {
             if (!p) return;
-            const spawn = anim.spawns.find((sp) => sp.r === r && sp.c === c);
-            if (spawn) scaleMap.set(p.id, clamp(1.45 - 0.45 * e, 0.5, 1.45));
+            const k = r * COLS + c;
+            if (dyingKeys.has(k) || spawnKeys.has(k)) return;
             posMap.set(p.id, { x: c * s.cell + s.cell / 2, y: r * s.cell + s.cell / 2 });
           })
         );
+        // умирающие — гаснут
         anim.pops.forEach((p) => {
-          if (anim.spawns.some((sp) => sp.r === p.r && sp.c === p.c)) return;
           dieMap.set(p.r * COLS + p.c, { p, k: easeOutQuad(t) });
+        });
+        // новые спец-фигуры (из уже обновлённой сетки) — влетают с масштабом
+        anim.spawns.forEach((sp) => {
+          const gp = s.engine.grid[sp.r][sp.c];
+          if (gp) {
+            posMap.set(gp.id, { x: sp.c * s.cell + s.cell / 2, y: sp.r * s.cell + s.cell / 2 });
+            scaleMap.set(gp.id, clamp(1.45 - 0.45 * e, 0.5, 1.45));
+          }
         });
       } else if (s.anim?.kind === "shuffle") {
         const anim = s.anim;
         const t = clamp((now - anim.t0) / anim.dur, 0, 1);
         const e = easeOutQuad(t);
-        s.engine.grid.forEach((row, r) =>
+        aliveGrid.forEach((row, r) =>
           row.forEach((p, c) => {
             if (!p) return;
             const from = anim.from.get(p.id);
@@ -779,7 +863,7 @@ export default function MatchGame({
           })
         );
       } else {
-        s.engine.grid.forEach((row, r) =>
+        aliveGrid.forEach((row, r) =>
           row.forEach((p, c) => {
             if (p) posMap.set(p.id, { x: c * s.cell + s.cell / 2, y: r * s.cell + s.cell / 2 });
           })
@@ -799,12 +883,12 @@ export default function MatchGame({
         ctx.restore();
       });
 
-      // живые фигуры
-      s.engine.grid.forEach((row, r) =>
+      // живые фигуры — из живой сетки и только те, у кого есть позиция в posMap
+      aliveGrid.forEach((row, r) =>
         row.forEach((p, c) => {
           if (!p) return;
-          if (s.anim?.kind === "swap" && swapPos.has(p.id)) return;
-          const pos = posMap.get(p.id) ?? { x: c * s.cell + s.cell / 2, y: r * s.cell + s.cell / 2 };
+          const pos = posMap.get(p.id);
+          if (!pos) return; // умирающие/спавн-клетки рисуются отдельно
           const sc = scaleMap.get(p.id);
           if (sc !== undefined && sc !== 1) {
             ctx.save();
@@ -817,10 +901,26 @@ export default function MatchGame({
           }
         })
       );
+      // свап-фигуры поверх
       swapPos.forEach((pos, id) => {
-        const piece = findPieceById(id);
+        const piece = s.anim?.kind === "swap" ? (id === s.anim.vpA.id ? s.anim.vpA : s.anim.vpB) : findPieceById(id);
         if (piece) drawGem(ctx, pos.x, pos.y, s.cell, piece.color, piece.kind, now, id);
       });
+      // новые спец-фигуры в клетках спавна (их нет в живой сетке — они уже в engine.grid)
+      if (s.anim?.kind === "die") {
+        s.anim.spawns.forEach((sp) => {
+          const gp = s.engine.grid[sp.r][sp.c];
+          if (!gp) return;
+          const pos = posMap.get(gp.id);
+          if (!pos) return;
+          const sc = scaleMap.get(gp.id) ?? 1;
+          ctx.save();
+          ctx.translate(pos.x, pos.y);
+          ctx.scale(sc, sc);
+          drawGem(ctx, 0, 0, s.cell, gp.color, gp.kind, now, sp.r * COLS + sp.c);
+          ctx.restore();
+        });
+      }
 
       // ховер и выделение
       if (!s.anim && !s.queue.length && !s.finished) {
@@ -1055,29 +1155,35 @@ export default function MatchGame({
         <aside className="hidden lg:flex flex-col gap-3 w-56 shrink-0">
           <div className="panel-frame cut">
             <div className="panel-in cut px-3 py-3">
-              <div className="font-disp text-[11px] tracking-widest text-grn mb-2">ЗАДАНИЕ</div>
-              <div className="flex items-center gap-2.5">
-                <QuestGem color={questUi.color} />
-                <div className="flex-1 min-w-0">
-                  <div className="font-body text-xs text-snow leading-tight">
-                    Разбей <b className="tabnum">{questUi.goal}</b> фигур этого цвета
-                  </div>
-                  <div className="mt-1.5 h-2 cut-sm bg-panel border border-line overflow-hidden">
-                    <div
-                      className="h-full transition-[width] duration-300"
-                      style={{
-                        width: `${clamp((questUi.progress / questUi.goal) * 100, 0, 100)}%`,
-                        background: GEM_COLORS[questUi.color]?.base ?? "#3fa9ff",
-                      }}
-                    />
-                  </div>
-                  <div className="flex justify-between mt-1 text-[10px] text-dim">
-                    <span className="tabnum">
-                      {questUi.progress}/{questUi.goal}
-                    </span>
-                    <span className="text-amb tabnum">+{Math.round(questReward(questUi.tier) * st.current.mult)} монет</span>
-                  </div>
+              <div className="flex items-center justify-between mb-2">
+                <div className="font-disp text-[11px] tracking-widest text-grn">ЗАДАНИЯ</div>
+                <div className="font-body text-[10px] text-dim tabnum">
+                  выполнено: <b className="text-grn">{st.current.questsDone}</b>
                 </div>
+              </div>
+              <div className="space-y-2.5">
+                {questUi.map((q) => (
+                  <div key={q.id} className="flex items-center gap-2">
+                    <QuestGem color={q.color} size={30} />
+                    <div className="flex-1 min-w-0">
+                      <div className="h-1.5 cut-sm bg-panel border border-line overflow-hidden">
+                        <div
+                          className="h-full transition-[width] duration-300"
+                          style={{
+                            width: `${clamp((q.progress / q.goal) * 100, 0, 100)}%`,
+                            background: GEM_COLORS[q.color]?.base ?? "#3fa9ff",
+                          }}
+                        />
+                      </div>
+                      <div className="flex justify-between mt-0.5 text-[9px] text-dim">
+                        <span className="tabnum">
+                          {q.progress}/{q.goal}
+                        </span>
+                        <span className="text-amb tabnum">+{Math.round(questReward(q.tier) * st.current.mult)}</span>
+                      </div>
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
           </div>
@@ -1121,8 +1227,9 @@ export default function MatchGame({
           </div>
         </aside>
 
-        {/* доска */}
-        <div className="flex-1 min-w-0 flex items-center justify-center">
+        {/* доска + вертикальный прогресс-бар цели */}
+        <div className="flex-1 min-w-0 flex items-center justify-center gap-2">
+          <VerticalGoalBar score={scoreUi} target={run.target} done={scoreUi >= run.target} />
           <div
             ref={boardWrapRef}
             className="relative h-full w-full max-w-full flex items-center justify-center"
@@ -1162,27 +1269,30 @@ export default function MatchGame({
         </aside>
       </div>
 
-      {/* мобильный блок задания */}
+      {/* мобильный блок заданий */}
       <div className="lg:hidden px-3 pb-3 shrink-0">
-        <div className="panel-frame cut-sm">
-          <div className="panel-in cut-sm px-3 py-2 flex items-center gap-3">
-            <QuestGem color={questUi.color} size={30} />
-            <div className="flex-1">
-              <div className="h-2 cut-sm bg-panel border border-line overflow-hidden">
-                <div
-                  className="h-full transition-[width] duration-300"
-                  style={{
-                    width: `${clamp((questUi.progress / questUi.goal) * 100, 0, 100)}%`,
-                    background: GEM_COLORS[questUi.color]?.base ?? "#3fa9ff",
-                  }}
-                />
+        <div className="flex gap-2 overflow-x-auto">
+          {questUi.map((q) => (
+            <div key={q.id} className="panel-frame cut-sm shrink-0">
+              <div className="panel-in cut-sm px-2.5 py-1.5 flex items-center gap-2">
+                <QuestGem color={q.color} size={24} />
+                <div className="w-16">
+                  <div className="h-1.5 cut-sm bg-panel border border-line overflow-hidden">
+                    <div
+                      className="h-full transition-[width] duration-300"
+                      style={{
+                        width: `${clamp((q.progress / q.goal) * 100, 0, 100)}%`,
+                        background: GEM_COLORS[q.color]?.base ?? "#3fa9ff",
+                      }}
+                    />
+                  </div>
+                </div>
+                <span className="font-disp text-[10px] text-snow tabnum">
+                  {q.progress}/{q.goal}
+                </span>
               </div>
             </div>
-            <span className="font-disp text-[11px] text-snow tabnum">
-              {questUi.progress}/{questUi.goal}
-            </span>
-            <span className="font-disp text-[11px] text-amb tabnum">+{Math.round(questReward(questUi.tier) * st.current.mult)}</span>
-          </div>
+          ))}
         </div>
       </div>
 
@@ -1298,6 +1408,37 @@ function Stat({ label, value, accent, wide }: { label: string; value: string; ac
         <div className="font-body text-[10px] text-dim tracking-wider">{label}</div>
         <div className={`font-disp text-lg tabnum ${accent ?? "text-snow"}`}>{value}</div>
       </div>
+    </div>
+  );
+}
+
+/** Вертикальный прогресс-бар слева от доски: сколько сейчас / сколько нужно */
+function VerticalGoalBar({ score, target, done }: { score: number; target: number; done: boolean }) {
+  const pct = clamp((score / target) * 100, 0, 100);
+  return (
+    <div className="hidden sm:flex flex-col items-center gap-1.5 self-stretch py-1" title="Прогресс к цели">
+      <div
+        className={`font-disp text-[10px] tracking-widest ${done ? "text-grn" : "text-cy"}`}
+      >
+        {done ? "ЦЕЛЬ" : "ЦЕЛЬ"}
+      </div>
+      <div className="relative flex-1 w-4 cut-sm bg-panel border border-line overflow-hidden min-h-[120px]">
+        <div
+          className="absolute bottom-0 left-0 right-0 transition-[height] duration-300"
+          style={{
+            height: `${pct}%`,
+            background: done ? "linear-gradient(0deg, #3ce06c, #a0f0ba)" : "linear-gradient(0deg, #3fa9ff, #3ce06c)",
+          }}
+        />
+        {/* риска цели — 100% */}
+        <div className="absolute top-0 left-0 right-0 h-0.5 bg-volt/80" />
+      </div>
+      <div className="font-body text-[9px] text-dim tabnum text-center leading-tight w-12">
+        {score.toLocaleString("ru-RU")}
+        <br />
+        <span className="text-snow/70">/ {target.toLocaleString("ru-RU")}</span>
+      </div>
+      {done && <div className="font-disp text-[9px] text-grn tracking-widest low-pulse">ВЗЯТА</div>}
     </div>
   );
 }

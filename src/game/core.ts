@@ -63,8 +63,13 @@ export type EngineEvent =
   | { t: "starStar"; n: number } // звезда+звезда: стёрто N фигур
   | { t: "wipe"; n: number }; // полное стирание поля
 
+/**
+ * Каждый шаг несёт снапшот сетки — состояние доски именно на момент этого шага.
+ * Движок просчитывает весь каскад вперёд, поэтому рендер не может смотреть на
+ * grid (он уже финальный) и обязан рисовать «живые» фигуры из снапшота шага.
+ */
 export type Step =
-  | { t: "swap"; a: Cell; b: Cell; back: boolean }
+  | { t: "swap"; a: Cell; b: Cell; back: boolean; grid: Grid }
   | {
       t: "destroy";
       pops: Pop[];
@@ -76,8 +81,9 @@ export type Step =
       shake: number;
       wipe: boolean;
       events: EngineEvent[];
+      grid: Grid; // сетка ДО разрушения
     }
-  | { t: "fall"; drops: Drop[] }
+  | { t: "fall"; drops: Drop[]; grid: Grid } // сетка после разрушения, ДО гравитации
   | { t: "shuffle"; grid: Grid };
 
 export const isBolt = (k: Kind): boolean => k === "lineH" || k === "lineV" || k === "cross";

@@ -5,16 +5,21 @@ import { sfx } from "./game/audio";
 import {
   MAX_MAGNET_LVL,
   MAX_MOVES_LVL,
+  MAX_QUESTS_LVL,
   PROMO_CODE,
+  PROMO_COINS,
   PROMO_MOVES,
   baseMovesFor,
   coinMult,
   defaultSave,
+  ensureQuests,
   loadSave,
   magnetUpgradeCost,
+  maxQuests,
   movesUpgradeCost,
   persistSave,
   questReward,
+  questUpgradeCost,
   targetFor,
   type SaveData,
 } from "./game/meta";
@@ -55,7 +60,8 @@ export default function App() {
       runs: save.runs + 1,
       wins: save.wins + (r.won ? 1 : 0),
       best: Math.max(save.best, r.score),
-      quest: r.quest,
+      quests: ensureQuests(r.quests, maxQuests(save.upQuests), r.questsDone),
+      questsDone: r.questsDone,
       exotics: [...[...r.exotics].reverse(), ...save.exotics].slice(0, 50),
     });
     setRun(null);
@@ -90,11 +96,24 @@ export default function App() {
                 sfx.levelup();
                 update({ ...save, coins: save.coins - cost, upMoves: save.upMoves + 1 });
               } else sfx.bad();
-            } else {
+            } else if (kind === "magnet") {
               const cost = magnetUpgradeCost(save.upMagnet);
               if (save.coins >= cost && save.upMagnet < MAX_MAGNET_LVL) {
                 sfx.levelup();
                 update({ ...save, coins: save.coins - cost, upMagnet: save.upMagnet + 1 });
+              } else sfx.bad();
+            } else {
+              // доп. контракт: +1 одновременное задание (до числа цветов)
+              const cost = questUpgradeCost(save.upQuests);
+              if (save.coins >= cost && save.upQuests < MAX_QUESTS_LVL) {
+                sfx.levelup();
+                const upQuests = save.upQuests + 1;
+                update({
+                  ...save,
+                  coins: save.coins - cost,
+                  upQuests,
+                  quests: ensureQuests(save.quests, maxQuests(upQuests), save.questsDone),
+                });
               } else sfx.bad();
             }
           }}
@@ -105,7 +124,8 @@ export default function App() {
         <MatchGame
           key={runKey}
           run={run}
-          quest={save.quest}
+          quests={save.quests}
+          questsDone={save.questsDone}
           coinMultiplier={coinMult(save.upMagnet)}
           muted={muted}
           onToggleMute={toggleMute}
@@ -128,8 +148,16 @@ export default function App() {
             if (save.promoUsed) return { ok: false, msg: "Промокод уже был активирован" };
             if (norm === PROMO_CODE) {
               sfx.quest();
-              update({ ...save, promoUsed: true, pendingPromoMoves: PROMO_MOVES });
-              return { ok: true, msg: `Промо принят! +${PROMO_MOVES} ходов в следующем заходе` };
+              update({
+                ...save,
+                promoUsed: true,
+                pendingPromoMoves: PROMO_MOVES,
+                coins: save.coins + PROMO_COINS,
+              });
+              return {
+                ok: true,
+                msg: `Промо принят! +${PROMO_MOVES} ходов и +${PROMO_COINS.toLocaleString("ru-RU")} монет`,
+              };
             }
             sfx.bad();
             return { ok: false, msg: "Неверный промокод" };
@@ -159,14 +187,14 @@ function Menu({
   onPlay: () => void;
   onToggleMute: () => void;
   onSettings: () => void;
-  onBuy: (kind: "moves" | "magnet") => void;
+  onBuy: (kind: "moves" | "magnet" | "quests") => void;
 }) {
   const baseMoves = baseMovesFor(save.upMoves);
   const nextRun = save.runs + 1;
   const target = targetFor(nextRun);
-  const q = save.quest;
   const movesCost = movesUpgradeCost(save.upMoves);
   const magnetCost = magnetUpgradeCost(save.upMagnet);
+  const questCost = questUpgradeCost(save.upQuests);
 
   return (
     <div className="relative z-10 min-h-dvh max-w-6xl mx-auto px-4 py-6 flex flex-col">
@@ -232,36 +260,45 @@ function Menu({
                 </div>
               </div>
 
-              {/* задание */}
+              {/* задания */}
               <div className="mb-4 p-3 bg-panel border border-line cut-sm">
-                <div className="font-disp text-[10px] tracking-[0.25em] text-grn mb-2">ТЕКУЩЕЕ ЗАДАНИЕ</div>
-                <div className="flex items-center gap-3">
-                  <GemSVG color={q.color} size={40} />
-                  <div className="flex-1">
-                    <div className="font-body text-xs text-snow">
-                      Разбей <b className="tabnum">{q.goal}</b> фигур этого цвета
-                    </div>
-                    <div className="mt-1 h-2 cut-sm bg-panel2 border border-line overflow-hidden">
-                      <div
-                        className="h-full"
-                        style={{
-                          width: `${Math.min(100, (q.progress / q.goal) * 100)}%`,
-                          background: GEM_COLORS[q.color]?.base ?? "#3fa9ff",
-                        }}
-                      />
-                    </div>
-                    <div className="flex justify-between mt-1 text-[10px] text-dim font-body">
-                      <span className="tabnum">
-                        {q.progress}/{q.goal}
-                      </span>
-                      <span className="text-amb tabnum">
-                        +{Math.round(questReward(q.tier) * coinMult(save.upMagnet))} монет
-                      </span>
-                    </div>
+                <div className="flex items-center justify-between mb-2">
+                  <div className="font-disp text-[10px] tracking-[0.25em] text-grn">ЗАДАНИЯ ({save.quests.length})</div>
+                  <div className="font-body text-[10px] text-dim tabnum">
+                    выполнено всего: <b className="text-grn">{save.questsDone}</b>
                   </div>
                 </div>
+                <div className="space-y-2">
+                  {save.quests.map((q) => (
+                    <div key={q.id} className="flex items-center gap-3">
+                      <GemSVG color={q.color} size={34} />
+                      <div className="flex-1 min-w-0">
+                        <div className="font-body text-[11px] text-snow">
+                          Разбей <b className="tabnum">{q.goal}</b> фигур этого цвета
+                        </div>
+                        <div className="mt-0.5 h-1.5 cut-sm bg-panel2 border border-line overflow-hidden">
+                          <div
+                            className="h-full"
+                            style={{
+                              width: `${Math.min(100, (q.progress / q.goal) * 100)}%`,
+                              background: GEM_COLORS[q.color]?.base ?? "#3fa9ff",
+                            }}
+                          />
+                        </div>
+                        <div className="flex justify-between mt-0.5 text-[10px] text-dim font-body">
+                          <span className="tabnum">
+                            {q.progress}/{q.goal}
+                          </span>
+                          <span className="text-amb tabnum">
+                            +{Math.round(questReward(q.tier) * coinMult(save.upMagnet))}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
                 <p className="mt-2 text-[10px] text-dim font-body">
-                  Задания меняются после выполнения, награды растут. Прогресс сохраняется между заходами.
+                  Выполняются одновременно. После выполнения задание сменяется новым, награды растут.
                 </p>
               </div>
 
@@ -345,6 +382,34 @@ function Menu({
                   >
                     <CoinIcon className="w-4 h-4" />
                     {save.upMagnet >= MAX_MAGNET_LVL ? "МАКС" : magnetCost.toLocaleString("ru-RU")}
+                  </button>
+                </div>
+
+                {/* доп. контракт */}
+                <div className="p-3.5 bg-panel border border-line cut-sm flex flex-col sm:col-span-2">
+                  <div className="flex items-center gap-2 mb-1.5">
+                    <svg viewBox="0 0 24 24" className="w-5 h-5 fill-grn">
+                      <path d="M19 3h-4.18A3 3 0 0 0 12 1a3 3 0 0 0-2.82 2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zm-7 0a1 1 0 1 1 0 2 1 1 0 0 1 0-2zm5 14H7v-2h10v2zm0-4H7v-2h10v2zm0-4H7V7h10v2z" />
+                    </svg>
+                    <div className="font-disp text-sm text-snow">ДОП. КОНТРАКТ</div>
+                  </div>
+                  <p className="font-body text-[11px] text-dim leading-snug mb-2">
+                    +1 одновременное задание (до {maxQuests(MAX_QUESTS_LVL)} — по числу цветов). Сейчас:{" "}
+                    <b className="text-grn tabnum">{maxQuests(save.upQuests)}</b>
+                    {save.upQuests >= MAX_QUESTS_LVL && <span className="text-grn"> (максимум)</span>}
+                  </p>
+                  <LevelPips lvl={save.upQuests} max={MAX_QUESTS_LVL} color="#3ce06c" />
+                  <button
+                    onClick={() => onBuy("quests")}
+                    disabled={save.coins < questCost || save.upQuests >= MAX_QUESTS_LVL}
+                    className={`mt-3 cut-sm px-3 py-2.5 font-disp text-sm flex items-center justify-center gap-2 ${
+                      save.coins >= questCost && save.upQuests < MAX_QUESTS_LVL
+                        ? "btn-arcade"
+                        : "bg-panel2 border border-line text-dim cursor-not-allowed"
+                    }`}
+                  >
+                    <CoinIcon className="w-4 h-4" />
+                    {save.upQuests >= MAX_QUESTS_LVL ? "МАКС" : questCost.toLocaleString("ru-RU")}
                   </button>
                 </div>
               </div>
