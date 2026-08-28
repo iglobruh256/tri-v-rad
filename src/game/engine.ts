@@ -1,0 +1,500 @@
+// Чистая логика доски: матчи, спец-фигуры, цепные активации, гравитация.
+// Движок мутирует grid и возвращает список анимационных шагов (Step[]).
+import {
+  COLS,
+  NCOLORS,
+  ROWS,
+  cellOf,
+  isBolt,
+  keyOf,
+  type Beam,
+  type Cell,
+  type Dir,
+  type Drop,
+  type Grid,
+  type Kind,
+  type Piece,
+  type Pop,
+  type SpawnAt,
+  type StarBeam,
+  type Step,
+} from "./core";
+
+let NEXT_ID = 1;
+const mk = (color: number, kind: Kind = "normal"): Piece => ({ id: NEXT_ID++, color, kind });
+
+interface Run {
+  cells: Cell[];
+  dir: Dir;
+}
+
+interface Group {
+  cells: Set<number>;
+  h: Cell[][];
+  v: Cell[][];
+}
+
+export interface SwapOutcome {
+  steps: Step[];
+  valid: boolean;
+}
+
+export class Engine {
+  grid: Grid;
+
+  constructor() {
+    this.grid = this.freshBoard();
+  }
+
+  private rand(n: number): number {
+    return Math.floor(Math.random() * n);
+  }
+
+  /** Новая доска без готовых матчей и хотя бы с одним доступным ходом */
+  freshBoard(): Grid {
+    let g: Grid = [];
+    for (let attempt = 0; attempt < 50; attempt++) {
+      g = Array.from({ length: ROWS }, () => Array<Piece | null>(COLS).fill(null));
+      for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+          let color: number;
+          do {
+            color = this.rand(NCOLORS);
+          } while (
+            (c >= 2 && g[r][c - 1]!.color === color && g[r][c - 2]!.color === color) ||
+            (r >= 2 && g[r - 1][c]!.color === color && g[r - 2][c]!.color === color)
+          );
+          g[r][c] = mk(color);
+        }
+      }
+      this.grid = g;
+      if (this.matchGroups().length === 0 && this.hasMoves()) return g;
+    }
+    return g;
+  }
+
+  // ── матчи ──────────────────────────────────────────────
+
+  private findRuns(): Run[] {
+    const runs: Run[] = [];
+    const g = this.grid;
+    for (let r = 0; r < ROWS; r++) {
+      let c = 0;
+      while (c < COLS) {
+        const p = g[r][c];
+        if (!p || p.kind === "star") {
+          c++;
+          continue;
+        }
+        let len = 1;
+        while (c + len < COLS) {
+          const q = g[r][c + len];
+          if (q && q.kind !== "star" && q.color === p.color) len++;
+          else break;
+        }
+        if (len >= 3) runs.push({ cells: Array.from({ length: len }, (_, i) => ({ r, c: c + i })), dir: "h" });
+        c += len;
+      }
+    }
+    for (let c = 0; c < COLS; c++) {
+      let r = 0;
+      while (r < ROWS) {
+        const p = g[r][c];
+        if (!p || p.kind === "star") {
+          r++;
+          continue;
+        }
+        let len = 1;
+        while (r + len < ROWS) {
+          const q = g[r + len][c];
+          if (q && q.kind !== "star" && q.color === p.color) len++;
+          else break;
+        }
+        if (len >= 3) runs.push({ cells: Array.from({ length: len }, (_, i) => ({ r: r + i, c })), dir: "v" });
+        r += len;
+      }
+    }
+    return runs;
+  }
+
+  /** Группы связанных линий (T/L-формы сливаются в одну группу) */
+  private matchGroups(): Group[] {
+    const runs = this.findRuns();
+    if (!runs.length) return [];
+    const parent = runs.map((_, i) => i);
+    const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+    const union = (a: number, b: number): void => {
+      parent[find(a)] = find(b);
+    };
+    const byCell = new Map<number, number[]>();
+    runs.forEach((run, i) => {
+      run.cells.forEach((p) => {
+        const k = keyOf(p.r, p.c);
+        const arr = byCell.get(k);
+        if (arr) arr.push(i);
+        else byCell.set(k, [i]);
+      });
+    });
+    byCell.forEach((ids) => {
+      for (let i = 1; i < ids.length; i++) union(ids[0], ids[i]);
+    });
+    const map = new Map<number, Group>();
+    runs.forEach((run, i) => {
+      const root = find(i);
+      let grp = map.get(root);
+      if (!grp) {
+        grp = { cells: new Set<number>(), h: [], v: [] };
+        map.set(root, grp);
+      }
+      run.cells.forEach((p) => grp.cells.add(keyOf(p.r, p.c)));
+      (run.dir === "h" ? grp.h : grp.v).push(run.cells);
+    });
+    return [...map.values()];
+  }
+
+  hasMatch(): boolean {
+    return this.matchGroups().length > 0;
+  }
+
+  hasMoves(): boolean {
+    const g = this.grid;
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const p = g[r][c];
+        if (!p) continue;
+        for (const [dr, dc] of [
+          [0, 1],
+          [1, 0],
+        ]) {
+          const r2 = r + dr;
+          const c2 = c + dc;
+          if (r2 >= ROWS || c2 >= COLS) continue;
+          const q = g[r2][c2];
+          if (!q) continue;
+          // звезда матчится с чем угодно, две молнии рванут при соединении
+          if (p.kind === "star" || q.kind === "star") return true;
+          if (isBolt(p.kind) && isBolt(q.kind)) return true;
+          g[r][c] = q;
+          g[r2][c2] = p;
+          const ok = this.matchGroups().length > 0;
+          g[r][c] = p;
+          g[r2][c2] = q;
+          if (ok) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // ── свап ───────────────────────────────────────────────
+
+  private swap(a: Cell, b: Cell): void {
+    const t = this.grid[a.r][a.c];
+    this.grid[a.r][a.c] = this.grid[b.r][b.c];
+    this.grid[b.r][b.c] = t;
+  }
+
+  trySwap(a: Cell, b: Cell): SwapOutcome {
+    const pa = this.grid[a.r][a.c];
+    const pb = this.grid[b.r][b.c];
+    if (!pa || !pb) return { steps: [], valid: false };
+    if (Math.abs(a.r - b.r) + Math.abs(a.c - b.c) !== 1) return { steps: [], valid: false };
+
+    const starInvolved = pa.kind === "star" || pb.kind === "star";
+    const boltPair = isBolt(pa.kind) && isBolt(pb.kind);
+
+    this.swap(a, b);
+
+    if (!starInvolved && !boltPair && this.matchGroups().length === 0) {
+      this.swap(a, b); // откат
+      return { steps: [{ t: "swap", a, b, back: true }], valid: false };
+    }
+
+    const steps: Step[] = [{ t: "swap", a, b, back: false }];
+
+    if (starInvolved) {
+      // после свапа pa стоит на b, pb — на a
+      const starPos = pa.kind === "star" ? b : a;
+      const otherPos = pa.kind === "star" ? a : b;
+      const other = this.grid[otherPos.r][otherPos.c]!;
+      this.starBlast(steps, starPos, other);
+    } else if (boltPair) {
+      // две молнии: активируются обе (игрок соединил их вручную)
+      this.boltCombo(steps, [b, a]);
+    } else {
+      this.cascade(steps, b);
+    }
+    return { steps, valid: true };
+  }
+
+  // ── цепные активации ───────────────────────────────────
+
+  private mostCommonColor(): number {
+    const counts = new Array(NCOLORS).fill(0);
+    this.grid.forEach((row) =>
+      row.forEach((p) => {
+        if (p && p.kind !== "star") counts[p.color]++;
+      })
+    );
+    let best = -1;
+    let bestN = 0;
+    counts.forEach((n, i) => {
+      if (n > bestN) {
+        bestN = n;
+        best = i;
+      }
+    });
+    return best >= 0 ? best : this.rand(NCOLORS);
+  }
+
+  /**
+   * Очередь активаций: молнии бьют по линиям, уничтоженные молнии активируются
+   * сами (цепная реакция), звёзды, задетые лучом, взрывают самый частый цвет.
+   */
+  private processQueue(
+    destroy: Set<number>,
+    q: Cell[],
+    beams: Beam[],
+    starBeams: StarBeam[],
+    opts: { wipe?: boolean } = {}
+  ): void {
+    const fired = new Set<number>();
+    while (q.length) {
+      const cell = q.shift()!;
+      const p = this.grid[cell.r][cell.c];
+      if (!p || fired.has(p.id)) continue;
+      fired.add(p.id);
+
+      if (p.kind === "star") {
+        if (opts.wipe) continue; // при полном стирании взрывать цвета бессмысленно
+        const color = this.mostCommonColor();
+        const to: Cell[] = [];
+        for (let r = 0; r < ROWS; r++) {
+          for (let c = 0; c < COLS; c++) {
+            const k = keyOf(r, c);
+            if (destroy.has(k)) continue;
+            const tp = this.grid[r][c];
+            if (tp && tp.kind !== "star" && tp.color === color) {
+              destroy.add(k);
+              to.push({ r, c });
+              if (isBolt(tp.kind)) q.push({ r, c });
+            }
+          }
+        }
+        starBeams.push({ from: { r: cell.r, c: cell.c }, to });
+        continue;
+      }
+
+      if (!isBolt(p.kind)) continue;
+      const dirs: Dir[] = p.kind === "lineH" ? ["h"] : p.kind === "lineV" ? ["v"] : ["h", "v"];
+      for (const dir of dirs) {
+        beams.push({ r: cell.r, c: cell.c, dir });
+        const n = dir === "h" ? COLS : ROWS;
+        for (let i = 0; i < n; i++) {
+          const rr = dir === "h" ? cell.r : i;
+          const cc = dir === "h" ? i : cell.c;
+          const k = keyOf(rr, cc);
+          const tp = this.grid[rr][cc];
+          if (destroy.has(k)) {
+            if (tp && !fired.has(tp.id) && (isBolt(tp.kind) || tp.kind === "star")) q.push({ r: rr, c: cc });
+            continue;
+          }
+          destroy.add(k);
+          if (tp && (isBolt(tp.kind) || tp.kind === "star")) q.push({ r: rr, c: cc });
+        }
+      }
+    }
+  }
+
+  private boltCombo(steps: Step[], positions: Cell[]): void {
+    const destroy = new Set<number>(positions.map((p) => keyOf(p.r, p.c)));
+    const beams: Beam[] = [];
+    const starBeams: StarBeam[] = [];
+    this.processQueue(destroy, [...positions], beams, starBeams);
+    this.pushDestroy(steps, destroy, beams, starBeams, [], 1, false);
+    this.applyDestroy(destroy, []);
+    steps.push(this.gravity());
+    this.cascade(steps, null);
+  }
+
+  private starBlast(steps: Step[], starPos: Cell, other: Piece): void {
+    const destroy = new Set<number>([keyOf(starPos.r, starPos.c)]);
+    const beams: Beam[] = [];
+    const starBeams: StarBeam[] = [];
+    const q: Cell[] = [];
+
+    if (other.kind === "star") {
+      // ЗВЕЗДА + ЗВЕЗДА: стираем всё поле; все молнии пальнут для эффекта
+      for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+          destroy.add(keyOf(r, c));
+          const p = this.grid[r][c];
+          if (p && isBolt(p.kind)) q.push({ r, c });
+        }
+      }
+      this.processQueue(destroy, q, beams, starBeams, { wipe: true });
+      this.pushDestroy(steps, destroy, beams, starBeams, [], 1, true);
+    } else {
+      const color = other.color;
+      const to: Cell[] = [];
+      for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+          const p = this.grid[r][c];
+          if (p && p.kind !== "star" && p.color === color) {
+            destroy.add(keyOf(r, c));
+            to.push({ r, c });
+            if (isBolt(p.kind)) q.push({ r, c });
+          }
+        }
+      }
+      starBeams.push({ from: { r: starPos.r, c: starPos.c }, to });
+      this.processQueue(destroy, q, beams, starBeams);
+      this.pushDestroy(steps, destroy, beams, starBeams, [], 1, false);
+    }
+    this.applyDestroy(destroy, []);
+    steps.push(this.gravity());
+    this.cascade(steps, null);
+  }
+
+  private pushDestroy(
+    steps: Step[],
+    destroy: Set<number>,
+    beams: Beam[],
+    starBeams: StarBeam[],
+    spawns: SpawnAt[],
+    combo: number,
+    wipe: boolean
+  ): void {
+    const pops: Pop[] = [...destroy].map((k) => {
+      const { r, c } = cellOf(k);
+      const p = this.grid[r][c]!;
+      return { r, c, color: p.color, kind: p.kind };
+    });
+    const starCells = starBeams.reduce((s, b) => s + b.to.length, 0);
+    const score = Math.round(
+      (destroy.size * 45 + beams.length * 130 + starCells * 70 + (wipe ? destroy.size * 25 : 0)) * combo
+    );
+    const shake = Math.min(4 + beams.length * 3 + (starBeams.length ? 5 : 0) + (wipe ? 10 : 0), 22);
+    steps.push({ t: "destroy", pops, beams, starBeams, spawns: [...spawns], score, combo, shake, wipe });
+  }
+
+  private applyDestroy(destroy: Set<number>, spawns: SpawnAt[]): void {
+    destroy.forEach((k) => {
+      const { r, c } = cellOf(k);
+      this.grid[r][c] = null;
+    });
+    spawns.forEach((s) => {
+      this.grid[s.r][s.c] = mk(s.color, s.kind);
+    });
+  }
+
+  // ── каскады ────────────────────────────────────────────
+
+  private cascade(steps: Step[], prefer: Cell | null): void {
+    let combo = 0;
+    for (;;) {
+      const groups = this.matchGroups();
+      if (!groups.length) break;
+      combo++;
+
+      const destroy = new Set<number>();
+      const spawns: SpawnAt[] = [];
+      const q: Cell[] = [];
+
+      for (const g of groups) {
+        g.cells.forEach((k) => destroy.add(k));
+        const allRuns = [...g.h, ...g.v];
+        const maxRun = Math.max(...allRuns.map((r) => r.length));
+        let kind: Kind | null = null;
+        let at: Cell | null = null;
+
+        const preferIn = prefer && g.cells.has(keyOf(prefer.r, prefer.c)) ? prefer : null;
+
+        if (maxRun >= 5) {
+          // 5 в ряд → ЗВЕЗДА
+          kind = "star";
+          const longest = allRuns.reduce((a, b) => (b.length > a.length ? b : a));
+          at = preferIn ?? longest[Math.floor(longest.length / 2)];
+        } else if (g.h.length > 0 && g.v.length > 0) {
+          // пересечение горизонтали и вертикали → ДВОЙНАЯ МОЛНИЯ
+          kind = "cross";
+          const hset = new Set(g.h.flat().map((p) => keyOf(p.r, p.c)));
+          at = g.v.flat().find((p) => hset.has(keyOf(p.r, p.c))) ?? cellOf([...g.cells][0]);
+        } else if (maxRun === 4) {
+          // 4 в ряд → молния вдоль направления линии
+          kind = g.h.length > 0 ? "lineH" : "lineV";
+          const run = allRuns[0];
+          at = preferIn ?? run[Math.floor(run.length / 2)];
+        }
+
+        if (kind && at) {
+          const src = this.grid[at.r][at.c]!;
+          spawns.push({ r: at.r, c: at.c, color: src.color, kind });
+        }
+      }
+
+      // молнии, попавшие в комбо, активируются
+      destroy.forEach((k) => {
+        const { r, c } = cellOf(k);
+        const p = this.grid[r][c];
+        if (p && isBolt(p.kind)) q.push({ r, c });
+      });
+
+      const beams: Beam[] = [];
+      const starBeams: StarBeam[] = [];
+      this.processQueue(destroy, q, beams, starBeams);
+
+      // клетки, где рождаются спец-фигуры, не разрушаются
+      spawns.forEach((s) => destroy.delete(keyOf(s.r, s.c)));
+
+      this.pushDestroy(steps, destroy, beams, starBeams, spawns, combo, false);
+      this.applyDestroy(destroy, spawns);
+      steps.push(this.gravity());
+      prefer = null;
+    }
+  }
+
+  private gravity(): Step {
+    const drops: Drop[] = [];
+    for (let c = 0; c < COLS; c++) {
+      let write = ROWS - 1;
+      for (let r = ROWS - 1; r >= 0; r--) {
+        const p = this.grid[r][c];
+        if (p) {
+          if (write !== r) {
+            this.grid[write][c] = p;
+            this.grid[r][c] = null;
+            drops.push({ id: p.id, color: p.color, kind: p.kind, fromR: r, toR: write, c });
+          }
+          write--;
+        }
+      }
+      const empty = write + 1; // сколько новых фигур упадёт сверху
+      for (let r = write; r >= 0; r--) {
+        const p = mk(this.rand(NCOLORS));
+        this.grid[r][c] = p;
+        drops.push({ id: p.id, color: p.color, kind: p.kind, fromR: r - empty, toR: r, c });
+      }
+    }
+    return { t: "fall", drops };
+  }
+
+  /** Перемешивание, когда ходов не осталось (сохраняет спец-фигуры) */
+  shuffleBoard(): Step {
+    const pieces: Piece[] = [];
+    this.grid.forEach((row) => row.forEach((p) => p && pieces.push(p)));
+    for (let attempt = 0; attempt < 80; attempt++) {
+      for (let i = pieces.length - 1; i > 0; i--) {
+        const j = this.rand(i + 1);
+        [pieces[i], pieces[j]] = [pieces[j], pieces[i]];
+      }
+      const g: Grid = Array.from({ length: ROWS }, () => Array<Piece | null>(COLS).fill(null));
+      let idx = 0;
+      for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) g[r][c] = pieces[idx++];
+      this.grid = g;
+      if (this.matchGroups().length === 0 && this.hasMoves()) return { t: "shuffle", grid: this.grid };
+    }
+    this.grid = this.freshBoard();
+    return { t: "shuffle", grid: this.grid };
+  }
+}
