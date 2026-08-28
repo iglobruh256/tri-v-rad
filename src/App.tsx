@@ -1,306 +1,591 @@
-import { useEffect, useState } from "react";
-import MatchGame from "./game/MatchGame";
+// Корень приложения: меню (копилка, кузница прокачки, заход), игра, настройки.
+import { useState } from "react";
+import MatchGame, { type RunEnd, type RunInfo } from "./game/MatchGame";
 import { sfx } from "./game/audio";
 import {
-  applyRun,
+  MAX_MAGNET_LVL,
+  MAX_MOVES_LVL,
+  PROMO_CODE,
+  PROMO_MOVES,
+  baseMovesFor,
+  coinMult,
+  defaultSave,
   loadSave,
-  movesFor,
+  magnetUpgradeCost,
+  movesUpgradeCost,
   persistSave,
+  questReward,
   targetFor,
-  xpNeed,
-  type ApplyOutcome,
-  type RunResult,
   type SaveData,
 } from "./game/meta";
-import { BoltIcon, GemSVG, KeyCap } from "./components/ui";
-import { clamp } from "./game/core";
+import { GEM_COLORS } from "./game/core";
+import { BoltIcon, CoinIcon, GearIcon, GemSVG, KeyCap } from "./components/ui";
 
 type Screen = "menu" | "game";
 
 export default function App() {
-  const [meta, setMeta] = useState<SaveData>(() => loadSave());
+  const [save, setSave] = useState<SaveData>(() => loadSave());
   const [screen, setScreen] = useState<Screen>("menu");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [run, setRun] = useState<RunInfo | null>(null);
   const [runKey, setRunKey] = useState(0);
-  const [outcome, setOutcome] = useState<ApplyOutcome | null>(null);
   const [muted, setMuted] = useState(sfx.isMuted());
 
-  useEffect(() => {
-    try {
-      void (document as Document & { fonts?: FontFaceSet }).fonts?.load('16px "Russo One"');
-    } catch {
-      /* noop */
-    }
-  }, []);
+  const update = (next: SaveData): void => {
+    setSave(next);
+    persistSave(next);
+  };
 
-  const startRun = () => {
+  const startRun = (): void => {
     sfx.unlock();
     sfx.click();
-    setOutcome(null);
+    const bonus = save.pendingPromoMoves;
+    const num = save.runs + 1;
+    const moves = baseMovesFor(save.upMoves) + bonus;
+    update({ ...save, pendingPromoMoves: 0 });
+    setRun({ num, moves, target: targetFor(num), bonusMoves: bonus });
     setRunKey((k) => k + 1);
     setScreen("game");
   };
 
-  const handleEnd = (res: RunResult) => {
-    const out = applyRun(meta, res);
-    persistSave(out.next);
-    setMeta(out.next);
-    setOutcome(out);
+  const onFinish = (r: RunEnd): void => {
+    update({
+      ...save,
+      coins: save.coins + r.coins,
+      runs: save.runs + 1,
+      wins: save.wins + (r.won ? 1 : 0),
+      best: Math.max(save.best, r.score),
+      quest: r.quest,
+      exotics: [...[...r.exotics].reverse(), ...save.exotics].slice(0, 50),
+    });
+    setRun(null);
+    setScreen("menu");
   };
 
-  const toggleMute = () => {
-    const m = !sfx.isMuted();
-    sfx.setMuted(m);
+  const toggleMute = (): void => {
+    const m = !muted;
     setMuted(m);
+    sfx.setMuted(m);
+    if (!m) sfx.click();
   };
-
-  const nextRunNo = meta.runs + 1;
-  const nextMoves = movesFor(meta.level);
-  const nextTarget = targetFor(nextRunNo);
-  const xpPct = clamp((meta.xp / xpNeed(meta.level)) * 100, 0, 100);
 
   return (
-    <div className="min-h-full relative">
-      <div className="storm-rays" />
-      <div className="storm-flash" />
-      <div className="vignette" />
+    <div className="min-h-dvh relative">
+      <div className="storm-rays" aria-hidden />
+      <div className="storm-flash" aria-hidden />
+      <div className="vignette" aria-hidden />
 
-      {screen === "game" ? (
-        <div className="h-full">
-          <MatchGame
-            key={runKey}
-            meta={meta}
-            outcome={outcome}
-            onEnd={handleEnd}
-            onRestart={() => {
-              setOutcome(null);
-              setRunKey((k) => k + 1);
-            }}
-            onExit={() => setScreen("menu")}
-          />
-        </div>
-      ) : (
-        <MenuScreen
-          meta={meta}
-          nextRunNo={nextRunNo}
-          nextMoves={nextMoves}
-          nextTarget={nextTarget}
-          xpPct={xpPct}
+      {screen === "menu" && !run && (
+        <Menu
+          save={save}
           muted={muted}
           onPlay={startRun}
-          onMute={toggleMute}
+          onToggleMute={toggleMute}
+          onSettings={() => setSettingsOpen(true)}
+          onBuy={(kind) => {
+            sfx.unlock();
+            if (kind === "moves") {
+              const cost = movesUpgradeCost(save.upMoves);
+              if (save.coins >= cost && save.upMoves < MAX_MOVES_LVL) {
+                sfx.levelup();
+                update({ ...save, coins: save.coins - cost, upMoves: save.upMoves + 1 });
+              } else sfx.bad();
+            } else {
+              const cost = magnetUpgradeCost(save.upMagnet);
+              if (save.coins >= cost && save.upMagnet < MAX_MAGNET_LVL) {
+                sfx.levelup();
+                update({ ...save, coins: save.coins - cost, upMagnet: save.upMagnet + 1 });
+              } else sfx.bad();
+            }
+          }}
+        />
+      )}
+
+      {screen === "game" && run && (
+        <MatchGame
+          key={runKey}
+          run={run}
+          quest={save.quest}
+          coinMultiplier={coinMult(save.upMagnet)}
+          muted={muted}
+          onToggleMute={toggleMute}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onFinish={onFinish}
+          onExit={() => {
+            setRun(null);
+            setScreen("menu");
+          }}
+        />
+      )}
+
+      {settingsOpen && (
+        <SettingsOverlay
+          save={save}
+          muted={muted}
+          onToggleMute={toggleMute}
+          onPromo={(code) => {
+            const norm = code.trim().toLowerCase().replace(/["«»']/g, "");
+            if (save.promoUsed) return { ok: false, msg: "Промокод уже был активирован" };
+            if (norm === PROMO_CODE) {
+              sfx.quest();
+              update({ ...save, promoUsed: true, pendingPromoMoves: PROMO_MOVES });
+              return { ok: true, msg: `Промо принят! +${PROMO_MOVES} ходов в следующем заходе` };
+            }
+            sfx.bad();
+            return { ok: false, msg: "Неверный промокод" };
+          }}
+          onReset={() => {
+            sfx.bad();
+            update(defaultSave());
+          }}
+          onClose={() => setSettingsOpen(false)}
         />
       )}
     </div>
   );
 }
 
-// ── МЕНЮ ────────────────────────────────────────────────
-interface MenuProps {
-  meta: SaveData;
-  nextRunNo: number;
-  nextMoves: number;
-  nextTarget: number;
-  xpPct: number;
+// ── меню ────────────────────────────────────────────────
+function Menu({
+  save,
+  muted,
+  onPlay,
+  onToggleMute,
+  onSettings,
+  onBuy,
+}: {
+  save: SaveData;
   muted: boolean;
   onPlay: () => void;
-  onMute: () => void;
-}
+  onToggleMute: () => void;
+  onSettings: () => void;
+  onBuy: (kind: "moves" | "magnet") => void;
+}) {
+  const baseMoves = baseMovesFor(save.upMoves);
+  const nextRun = save.runs + 1;
+  const target = targetFor(nextRun);
+  const q = save.quest;
+  const movesCost = movesUpgradeCost(save.upMoves);
+  const magnetCost = magnetUpgradeCost(save.upMagnet);
 
-function MenuScreen({ meta, nextRunNo, nextMoves, nextTarget, xpPct, muted, onPlay, onMute }: MenuProps) {
   return (
-    <div className="relative z-10 min-h-full overflow-auto">
-      <div className="max-w-6xl mx-auto px-4 py-6 lg:py-10">
-        {/* шапка */}
-        <header className="flex items-start justify-between gap-4 mb-6 lg:mb-10">
-          <div className="rise-in">
-            <div className="flex items-center gap-3">
-              <span className="inline-block text-volt bolt-jitter drop-shadow-[0_0_14px_rgba(255,230,0,0.6)]">
-                <BoltIcon className="w-9 h-9 sm:w-12 sm:h-12 fill-volt" />
-              </span>
-              <h1 className="font-disp text-3xl sm:text-5xl lg:text-6xl leading-[0.95] text-snow chroma">
-                МОЛНИЕ<span className="text-volt">НОСНО</span>
-              </h1>
+    <div className="relative z-10 min-h-dvh max-w-6xl mx-auto px-4 py-6 flex flex-col">
+      {/* шапка */}
+      <header className="flex items-start justify-between gap-4 mb-6">
+        <div>
+          <div className="font-disp text-[11px] tracking-[0.35em] text-cy mb-1">ГРОЗОВАЯ ГОЛОВОЛОМКА</div>
+          <h1 className="chroma font-disp text-4xl sm:text-6xl leading-none text-snow">
+            МОЛНИЕ<span className="text-volt">НОСНО</span>
+          </h1>
+          <p className="font-body text-dim text-sm mt-2 max-w-md">
+            Собирай ряды на поле 10×10, куй молнии и звёзды, зарабатывай монеты и прокачивай запас ходов.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <div className="panel-frame cut-sm">
+            <div className="panel-in cut-sm px-3 py-2 flex items-center gap-2">
+              <CoinIcon className="w-5 h-5" />
+              <span className="font-disp text-lg text-amb tabnum">{save.coins.toLocaleString("ru-RU")}</span>
             </div>
-            <p className="mt-2 text-sm sm:text-base text-dim font-medium">
-              три в ряд · молнии · звёзды · цепные реакции — и всё больше ходов с каждым уровнем
-            </p>
           </div>
-          <button onClick={onMute} className="btn-ghost cut-sm w-10 h-10 grid place-items-center shrink-0" title="Звук">
-            <svg viewBox="0 0 24 24" className="w-5 h-5 fill-snow">
-              {muted ? (
-                <path d="M3 9v6h4l5 5V4L7 9H3zm18.5 3l2.5-2.5-1.4-1.4L20 10.6l-2.6-2.5-1.4 1.4 2.5 2.6-2.5 2.5 1.4 1.4 2.6-2.5 2.6 2.5 1.4-1.4L21.5 12z" />
-              ) : (
-                <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4zm-2.5-8.8v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z" />
-              )}
-            </svg>
+          <button aria-label="Звук" onClick={onToggleMute} className="btn-ghost cut-sm p-2.5">
+            {muted ? (
+              <svg viewBox="0 0 24 24" className="w-4 h-4 fill-red2">
+                <path d="M3 9v6h4l5 5V4L7 9H3zm18.5 3-2.3-2.3-1.4 1.4 2.3 2.3-2.3 2.3 1.4 1.4 2.3-2.3 2.3 2.3 1.4-1.4-2.3-2.3 2.3-2.3-1.4-1.4-2.3 2.3z" />
+              </svg>
+            ) : (
+              <svg viewBox="0 0 24 24" className="w-4 h-4 fill-volt">
+                <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z" />
+              </svg>
+            )}
           </button>
-        </header>
+          <button aria-label="Настройки" onClick={onSettings} className="btn-ghost cut-sm p-2.5 text-dim hover:text-snow">
+            <GearIcon className="w-5 h-5" />
+          </button>
+        </div>
+      </header>
 
-        <div className="grid lg:grid-cols-12 gap-4">
-          {/* левая колонка */}
-          <div className="lg:col-span-7 flex flex-col gap-4">
-            {/* следующий заход */}
-            <section className="panel-frame cut rise-in" style={{ animationDelay: "60ms" }}>
-              <div className="panel-in cut p-5 sm:p-6">
-                <div className="flex flex-wrap items-end justify-between gap-3">
-                  <div>
-                    <div className="font-disp text-[11px] tracking-[0.22em] text-cy">СЛЕДУЮЩИЙ ЗАХОД</div>
-                    <div className="font-disp text-4xl sm:text-5xl text-snow mt-1">
-                      №{nextRunNo}
-                      <span className="text-volt text-2xl sm:text-3xl ml-3">{nextTarget} ОЧКОВ</span>
-                    </div>
-                  </div>
-                  <div className="text-right">
-                    <div className="font-disp text-[11px] tracking-[0.22em] text-dim">ХОДОВ ДАДУТ</div>
-                    <div className="font-disp text-4xl sm:text-5xl text-volt tabnum flex items-center gap-2 justify-end">
-                      <BoltIcon className="w-7 h-7 fill-volt" />
-                      {nextMoves}
-                    </div>
+      {/* основной grid */}
+      <div className="grid lg:grid-cols-[minmax(300px,5fr)_7fr] gap-4 flex-1">
+        {/* левая колонка: заход */}
+        <div className="flex flex-col gap-4">
+          <div className="panel-frame cut">
+            <div className="panel-in cut px-5 py-5">
+              <div className="flex items-baseline justify-between mb-3">
+                <div className="font-disp text-xs tracking-[0.25em] text-cy">СЛЕДУЮЩИЙ ЗАХОД</div>
+                <div className="font-disp text-dim text-sm tabnum">№{nextRun}</div>
+              </div>
+              <div className="grid grid-cols-2 gap-3 mb-4">
+                <div>
+                  <div className="font-body text-[10px] text-dim tracking-wider mb-0.5">ХОДОВ</div>
+                  <div className="font-disp text-4xl text-snow tabnum flex items-center gap-2">
+                    <BoltIcon className="w-6 h-6 text-volt" />
+                    {baseMoves}
+                    {save.pendingPromoMoves > 0 && (
+                      <span className="font-disp text-base text-grn tabnum">+{save.pendingPromoMoves}</span>
+                    )}
                   </div>
                 </div>
-                <div className="mt-5 flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-                  <button onClick={onPlay} className="btn-arcade cut px-10 py-4 text-2xl flex items-center justify-center gap-2">
-                    ИГРАТЬ
-                    <BoltIcon className="w-6 h-6 fill-[#171203]" />
-                  </button>
-                  <p className="text-xs text-dim leading-snug">
-                    За ходы отвечает уровень бойца: <span className="text-cy font-bold">+2 хода за уровень</span>.
-                    Опыт капает с каждых набранных очков, победа по цели даёт бонус за сэкономленные ходы.
-                  </p>
+                <div>
+                  <div className="font-body text-[10px] text-dim tracking-wider mb-0.5">ЦЕЛЬ ПО ОЧКАМ</div>
+                  <div className="font-disp text-4xl text-snow tabnum">{target.toLocaleString("ru-RU")}</div>
                 </div>
               </div>
-            </section>
 
-            {/* профиль */}
-            <section className="panel-frame cut rise-in" style={{ animationDelay: "120ms" }}>
-              <div className="panel-in cut p-5">
-                <div className="flex items-center gap-4">
-                  <div className="w-14 h-14 shrink-0 grid place-items-center cut-sm bg-[#1c2650] border border-line">
-                    <span className="font-disp text-2xl text-mag">{meta.level}</span>
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-baseline justify-between gap-2">
-                      <span className="font-disp text-sm text-snow tracking-wide">БОЕЦ ГРОЗОВОГО ФРОНТА</span>
-                      <span className="text-[11px] text-dim tabnum">
-                        ур. {meta.level} · {meta.xp}/{xpNeed(meta.level)} оп.
-                      </span>
+              {/* задание */}
+              <div className="mb-4 p-3 bg-panel border border-line cut-sm">
+                <div className="font-disp text-[10px] tracking-[0.25em] text-grn mb-2">ТЕКУЩЕЕ ЗАДАНИЕ</div>
+                <div className="flex items-center gap-3">
+                  <GemSVG color={q.color} size={40} />
+                  <div className="flex-1">
+                    <div className="font-body text-xs text-snow">
+                      Разбей <b className="tabnum">{q.goal}</b> фигур этого цвета
                     </div>
-                    <div className="mt-1.5 h-2.5 bg-ink cut-sm overflow-hidden">
+                    <div className="mt-1 h-2 cut-sm bg-panel2 border border-line overflow-hidden">
                       <div
-                        className="h-full transition-[width] duration-500"
-                        style={{ width: `${xpPct}%`, background: "linear-gradient(90deg,#ff5ed2,#3fa9ff)" }}
+                        className="h-full"
+                        style={{
+                          width: `${Math.min(100, (q.progress / q.goal) * 100)}%`,
+                          background: GEM_COLORS[q.color]?.base ?? "#3fa9ff",
+                        }}
                       />
                     </div>
+                    <div className="flex justify-between mt-1 text-[10px] text-dim font-body">
+                      <span className="tabnum">
+                        {q.progress}/{q.goal}
+                      </span>
+                      <span className="text-amb tabnum">
+                        +{Math.round(questReward(q.tier) * coinMult(save.upMagnet))} монет
+                      </span>
+                    </div>
                   </div>
                 </div>
-                <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  <Stat label="РЕКОРД" value={String(meta.best)} accent="text-volt" />
-                  <Stat label="ЗАХОДОВ" value={String(meta.runs)} accent="text-cy" />
-                  <Stat label="ПОБЕД" value={String(meta.wins)} accent="text-grn" />
-                  <Stat label="ХОДОВ/ЗАХОД" value={String(nextMoves)} accent="text-mag" />
-                </div>
+                <p className="mt-2 text-[10px] text-dim font-body">
+                  Задания меняются после выполнения, награды растут. Прогресс сохраняется между заходами.
+                </p>
               </div>
-            </section>
 
-            {/* управление */}
-            <section className="panel-frame cut rise-in" style={{ animationDelay: "180ms" }}>
-              <div className="panel-in cut p-5">
-                <div className="font-disp text-[11px] tracking-[0.22em] text-cy mb-3">УПРАВЛЕНИЕ</div>
-                <ul className="grid sm:grid-cols-2 gap-x-6 gap-y-2 text-sm text-snow/90">
-                  <li className="flex items-center gap-2">
-                    <KeyCap>ЛКМ</KeyCap>
-                    <span className="text-dim">зажми фигуру и тяни в соседнюю клетку</span>
-                  </li>
-                  <li className="flex items-center gap-2">
-                    <KeyCap>КЛИК</KeyCap>
-                    <span className="text-dim">выбери фигуру, затем кликни соседнюю</span>
-                  </li>
-                  <li className="flex items-center gap-2">
-                    <KeyCap>←↑↓→</KeyCap>
-                    <span className="text-dim">курсор,</span>
-                    <KeyCap>ПРОБЕЛ</KeyCap>
-                    <span className="text-dim">выбор / свап</span>
-                  </li>
-                  <li className="flex items-center gap-2">
-                    <KeyCap>P</KeyCap>
-                    <span className="text-dim">пауза</span>
-                    <KeyCap>ESC</KeyCap>
-                    <span className="text-dim">тоже пауза</span>
-                  </li>
-                </ul>
-              </div>
-            </section>
+              <button onClick={onPlay} className="btn-arcade cut w-full py-4 text-lg sm:text-xl flex items-center justify-center gap-2">
+                <BoltIcon className="w-5 h-5" />
+                ИГРАТЬ
+              </button>
+              {save.pendingPromoMoves > 0 && (
+                <p className="mt-2 text-center font-disp text-[11px] text-grn tracking-wide">
+                  ПРОМО АКТИВЕН: +{save.pendingPromoMoves} ХОДОВ К ЗАХОДУ
+                </p>
+              )}
+            </div>
           </div>
 
-          {/* правая колонка: арсенал */}
-          <div className="lg:col-span-5 flex flex-col gap-4">
-            <section className="panel-frame cut rise-in" style={{ animationDelay: "100ms" }}>
-              <div className="panel-in cut p-5">
-                <div className="font-disp text-[11px] tracking-[0.22em] text-volt mb-3">АРСЕНАЛ</div>
-                <ul className="flex flex-col gap-3">
-                  <LegendItem color={0} kind="normal" name="ФИГУРА" text="Собирай 3+ в ряд: очки, каскады и комбо-множитель." />
-                  <LegendItem color={3} kind="lineH" name="МОЛНИЯ →" text="Рождается за 4 в ряд по горизонтали. Активируй — снесёт весь ряд." />
-                  <LegendItem color={2} kind="lineV" name="МОЛНИЯ ↓" text="За 4 в ряд по вертикали. Сносит колонку сверху донизу." />
-                  <LegendItem color={4} kind="cross" name="ДВОЙНАЯ МОЛНИЯ" text="T/L-пересечение линий: бьёт сразу и рядом, и колонкой." />
-                  <LegendItem color={1} kind="star" name="ЗВЕЗДА" text="За 5 в ряд. Обменяй с любой фигурой — сотрёт весь её цвет." />
-                </ul>
-              </div>
-            </section>
+          {/* статистика */}
+          <div className="panel-frame cut">
+            <div className="panel-in cut px-5 py-4 grid grid-cols-4 gap-2 text-center">
+              <MenuStat label="ЗАХОДЫ" value={String(save.runs)} />
+              <MenuStat label="ПОБЕДЫ" value={String(save.wins)} />
+              <MenuStat label="РЕКОРД" value={save.best.toLocaleString("ru-RU")} />
+              <MenuStat label="ЭКЗОТИКА" value={String(save.exotics.length)} />
+            </div>
+          </div>
+        </div>
 
-            <section className="panel-frame cut rise-in" style={{ animationDelay: "160ms" }}>
-              <div className="panel-in cut p-5">
-                <div className="font-disp text-[11px] tracking-[0.22em] text-mag mb-3">ЦЕПНАЯ РЕАКЦИЯ</div>
-                <ul className="flex flex-col gap-2.5 text-sm text-snow/90">
-                  <Rule text="Молния срабатывает, когда попадает в комбо — или когда её сносит чужой луч. Тогда бьёт уже она." />
-                  <Rule text="Соедини вручную две фигуры с молниями — любых цветов и направлений. Рванут обе." />
-                  <Rule text="Звезда + фигура: весь цвет исчезает, а молнии этого цвета активируются сами." />
-                  <Rule text="Звезда + звезда: стирает поле целиком. Молнии пальнут чисто ради вау-эффекта." />
-                </ul>
+        {/* правая колонка: кузница + арсенал */}
+        <div className="flex flex-col gap-4">
+          <div className="panel-frame cut">
+            <div className="panel-in cut px-5 py-5">
+              <div className="flex items-baseline justify-between mb-3">
+                <div className="font-disp text-xs tracking-[0.25em] text-amb">КУЗНИЦА ПРОКАЧКИ</div>
+                <div className="font-body text-[11px] text-dim">монеты → сила</div>
               </div>
-            </section>
 
-            <p className="text-center text-[11px] text-dim px-4">
-              Прогресс, уровень и рекорды сохраняются в этом браузере. Тело игры готово — фичи крутим дальше.
-            </p>
+              <div className="grid sm:grid-cols-2 gap-3">
+                {/* запас ходов */}
+                <div className="p-3.5 bg-panel border border-line cut-sm flex flex-col">
+                  <div className="flex items-center gap-2 mb-1.5">
+                    <BoltIcon className="w-5 h-5 text-volt" />
+                    <div className="font-disp text-sm text-snow">ЗАПАС ХОДОВ</div>
+                  </div>
+                  <p className="font-body text-[11px] text-dim leading-snug mb-2">
+                    +2 хода к каждому заходу. Сейчас: <b className="text-snow tabnum">{baseMoves}</b>
+                    {save.upMoves >= MAX_MOVES_LVL && <span className="text-grn"> (максимум)</span>}
+                  </p>
+                  <LevelPips lvl={save.upMoves} max={MAX_MOVES_LVL} color="#ffe600" />
+                  <button
+                    onClick={() => onBuy("moves")}
+                    disabled={save.coins < movesCost || save.upMoves >= MAX_MOVES_LVL}
+                    className={`mt-3 cut-sm px-3 py-2.5 font-disp text-sm flex items-center justify-center gap-2 ${
+                      save.coins >= movesCost && save.upMoves < MAX_MOVES_LVL
+                        ? "btn-arcade"
+                        : "bg-panel2 border border-line text-dim cursor-not-allowed"
+                    }`}
+                  >
+                    <CoinIcon className="w-4 h-4" />
+                    {save.upMoves >= MAX_MOVES_LVL ? "МАКС" : movesCost.toLocaleString("ru-RU")}
+                  </button>
+                </div>
+
+                {/* магнит монет */}
+                <div className="p-3.5 bg-panel border border-line cut-sm flex flex-col">
+                  <div className="flex items-center gap-2 mb-1.5">
+                    <CoinIcon className="w-5 h-5" />
+                    <div className="font-disp text-sm text-snow">МАГНИТ МОНЕТ</div>
+                  </div>
+                  <p className="font-body text-[11px] text-dim leading-snug mb-2">
+                    +10% ко всем монетам. Сейчас: <b className="text-amb tabnum">×{coinMult(save.upMagnet).toFixed(1)}</b>
+                    {save.upMagnet >= MAX_MAGNET_LVL && <span className="text-grn"> (максимум)</span>}
+                  </p>
+                  <LevelPips lvl={save.upMagnet} max={MAX_MAGNET_LVL} color="#ffb424" />
+                  <button
+                    onClick={() => onBuy("magnet")}
+                    disabled={save.coins < magnetCost || save.upMagnet >= MAX_MAGNET_LVL}
+                    className={`mt-3 cut-sm px-3 py-2.5 font-disp text-sm flex items-center justify-center gap-2 ${
+                      save.coins >= magnetCost && save.upMagnet < MAX_MAGNET_LVL
+                        ? "btn-cy"
+                        : "bg-panel2 border border-line text-dim cursor-not-allowed"
+                    }`}
+                  >
+                    <CoinIcon className="w-4 h-4" />
+                    {save.upMagnet >= MAX_MAGNET_LVL ? "МАКС" : magnetCost.toLocaleString("ru-RU")}
+                  </button>
+                </div>
+              </div>
+
+              <p className="mt-3 text-[10px] text-dim font-body">
+                Монеты капают за каждые 500 очков, за ковку молний (двойная — ×2) и звёзд, за задания и экзотические ситуации.
+              </p>
+            </div>
+          </div>
+
+          {/* арсенал */}
+          <div className="panel-frame cut">
+            <div className="panel-in cut px-5 py-4">
+              <div className="font-disp text-xs tracking-[0.25em] text-cy mb-3">АРСЕНАЛ</div>
+              <div className="grid sm:grid-cols-2 gap-x-5 gap-y-2.5">
+                <MenuArsenal kind="lineH" title="МОЛНИЯ" text="4 в ряд — сносит весь ряд или колонку, когда попадает в комбо" />
+                <MenuArsenal kind="cross" title="ДВОЙНАЯ МОЛНИЯ" text="T/L-пересечение — бьёт сразу и рядом, и колонкой" />
+                <MenuArsenal kind="star" title="ЗВЕЗДА" text="5 в ряд — свап с фигурой стирает весь её цвет" />
+                <MenuArsenal kind="star" two title="ЗВЕЗДА + ЗВЕЗДА" text="стирает всё поле, молнии палят для вау-эффекта" />
+              </div>
+            </div>
+          </div>
+
+          {/* управление */}
+          <div className="panel-frame cut">
+            <div className="panel-in cut px-5 py-4">
+              <div className="font-disp text-xs tracking-[0.25em] text-mag mb-2.5">УПРАВЛЕНИЕ</div>
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-2 font-body text-[11px] text-dim">
+                <span>
+                  <b className="text-snow">Тяни</b> фигуру в сторону — свап
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <KeyCap>←</KeyCap>
+                  <KeyCap>↑</KeyCap>
+                  <KeyCap>↓</KeyCap>
+                  <KeyCap>→</KeyCap> выбор
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <KeyCap>ПРОБЕЛ</KeyCap> свап
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <KeyCap>ESC</KeyCap> пауза
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <KeyCap>M</KeyCap> звук
+                </span>
+              </div>
+            </div>
           </div>
         </div>
       </div>
+
+      <footer className="mt-5 text-center font-body text-[10px] text-dim/70">
+        Прогресс, монеты и журнал экзотики сохраняются в этом браузере · v2 — экономика монет
+      </footer>
     </div>
   );
 }
 
-function Stat({ label, value, accent }: { label: string; value: string; accent: string }) {
+function MenuStat({ label, value }: { label: string; value: string }) {
   return (
-    <div className="panel-frame cut-sm">
-      <div className="panel-in cut-sm px-3 py-2">
-        <div className="font-disp text-[9px] tracking-[0.18em] text-dim">{label}</div>
-        <div className={`font-disp text-lg tabnum ${accent}`}>{value}</div>
+    <div>
+      <div className="font-disp text-xl text-snow tabnum leading-tight">{value}</div>
+      <div className="font-body text-[9px] tracking-widest text-dim">{label}</div>
+    </div>
+  );
+}
+
+function LevelPips({ lvl, max, color }: { lvl: number; max: number; color: string }) {
+  return (
+    <div className="flex gap-1">
+      {Array.from({ length: max }, (_, i) => (
+        <span
+          key={i}
+          className="h-1.5 flex-1"
+          style={{ background: i < lvl ? color : "#22305f", clipPath: "polygon(2px 0, 100% 0, calc(100% - 2px) 100%, 0 100%)" }}
+        />
+      ))}
+    </div>
+  );
+}
+
+function MenuArsenal({ kind, title, text, two = false }: { kind: "lineH" | "cross" | "star"; title: string; text: string; two?: boolean }) {
+  return (
+    <div className="flex items-center gap-3">
+      <div className="relative shrink-0">
+        <GemSVG color={3} kind={kind} size={44} />
+        {two && (
+          <div className="absolute -right-2 -top-1">
+            <GemSVG color={5} kind="star" size={26} />
+          </div>
+        )}
+      </div>
+      <div>
+        <div className="font-disp text-[11px] text-volt tracking-wide">{title}</div>
+        <div className="font-body text-[11px] text-dim leading-snug">{text}</div>
       </div>
     </div>
   );
 }
 
-function LegendItem({ color, kind, name, text }: { color: number; kind: "normal" | "lineH" | "lineV" | "cross" | "star"; name: string; text: string }) {
-  return (
-    <li className="flex items-start gap-3 group">
-      <span className="shrink-0 transition-transform duration-150 group-hover:scale-110 group-hover:-rotate-3">
-        <GemSVG color={color} kind={kind} />
-      </span>
-      <div className="min-w-0">
-        <div className="font-disp text-sm text-snow tracking-wide">{name}</div>
-        <div className="text-[13px] text-dim leading-snug">{text}</div>
-      </div>
-    </li>
-  );
-}
+// ── настройки ───────────────────────────────────────────
+function SettingsOverlay({
+  save,
+  muted,
+  onToggleMute,
+  onPromo,
+  onReset,
+  onClose,
+}: {
+  save: SaveData;
+  muted: boolean;
+  onToggleMute: () => void;
+  onPromo: (code: string) => { ok: boolean; msg: string };
+  onReset: () => void;
+  onClose: () => void;
+}) {
+  const [code, setCode] = useState("");
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [armed, setArmed] = useState(false);
 
-function Rule({ text }: { text: string }) {
   return (
-    <li className="flex items-start gap-2">
-      <BoltIcon className="w-3.5 h-3.5 fill-volt mt-0.5 shrink-0" />
-      <span className="text-[13px] text-dim leading-snug">
-        <span className="text-snow/90">{text}</span>
-      </span>
-    </li>
+    <div className="fixed inset-0 z-30 bg-[rgba(5,8,20,0.86)] flex items-center justify-center p-4">
+      <div className="panel-frame cut w-[min(96vw,560px)] max-h-[92dvh] overflow-auto rise-in">
+        <div className="panel-in cut px-6 py-6">
+          <div className="flex items-center justify-between mb-5">
+            <h2 className="font-disp text-2xl text-snow tracking-wide">НАСТРОЙКИ</h2>
+            <button onClick={onClose} className="btn-ghost cut-sm px-3 py-1.5 text-xs">
+              ЗАКРЫТЬ
+            </button>
+          </div>
+
+          {/* звук */}
+          <section className="mb-5 p-3.5 bg-panel border border-line cut-sm flex items-center justify-between">
+            <div>
+              <div className="font-disp text-sm text-snow">ЗВУК</div>
+              <div className="font-body text-[11px] text-dim">Синтезаторные эффекты на каждое действие</div>
+            </div>
+            <button
+              onClick={onToggleMute}
+              className={`cut-sm px-4 py-2 font-disp text-sm ${muted ? "bg-panel2 border border-line text-dim" : "btn-arcade"}`}
+            >
+              {muted ? "ВЫКЛ" : "ВКЛ"}
+            </button>
+          </section>
+
+          {/* промокод */}
+          <section className="mb-5 p-3.5 bg-panel border border-line cut-sm">
+            <div className="font-disp text-sm text-snow mb-1">ПРОМОКОД</div>
+            <div className="font-body text-[11px] text-dim mb-2.5">
+              {save.promoUsed ? "Промокод уже активирован на этом аккаунте." : "Введи код — получишь гору ходов на следующий заход."}
+            </div>
+            <div className="flex gap-2">
+              <input
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && code.trim()) {
+                    const r = onPromo(code);
+                    setMsg({ ok: r.ok, text: r.msg });
+                    if (r.ok) setCode("");
+                  }
+                }}
+                placeholder="введи промокод…"
+                className="flex-1 min-w-0 bg-panel2 border border-line cut-sm px-3 py-2.5 font-body text-sm text-snow outline-none focus:border-line2 placeholder:text-dim/60"
+              />
+              <button
+                onClick={() => {
+                  if (!code.trim()) return;
+                  const r = onPromo(code);
+                  setMsg({ ok: r.ok, text: r.msg });
+                  if (r.ok) setCode("");
+                }}
+                className="btn-cy cut-sm px-4 py-2 text-sm"
+              >
+                ПРИНЯТЬ
+              </button>
+            </div>
+            {msg && (
+              <p className={`mt-2 font-disp text-[11px] tracking-wide ${msg.ok ? "text-grn" : "text-red2"}`}>{msg.text}</p>
+            )}
+          </section>
+
+          {/* журнал экзотики */}
+          <section className="mb-5 p-3.5 bg-panel border border-line cut-sm">
+            <div className="flex items-baseline justify-between mb-2">
+              <div className="font-disp text-sm text-mag">ЖУРНАЛ ЭКЗОТИЧЕСКИХ СИТУАЦИЙ</div>
+              <div className="font-body text-[10px] text-dim tabnum">{save.exotics.length} записей</div>
+            </div>
+            {save.exotics.length === 0 ? (
+              <p className="font-body text-[11px] text-dim">
+                Пока пусто. Устрой цепную реакцию из трёх молний, зацепи звезду лучом, собери ряд из шести или столкни две
+                звезды — и безумство попадёт сюда (и принесёт монеты).
+              </p>
+            ) : (
+              <ul className="space-y-1.5 max-h-56 overflow-auto pr-1">
+                {save.exotics.map((e) => (
+                  <li key={e.id} className="flex items-center gap-3 px-2.5 py-1.5 bg-panel2 border border-line/60 cut-sm">
+                    <div className="flex-1 min-w-0">
+                      <span className="font-disp text-[11px] text-mag tracking-wide">{e.name}</span>
+                      <span className="font-body text-[10px] text-dim ml-2">{e.detail}</span>
+                    </div>
+                    <span className="font-disp text-[11px] text-amb tabnum shrink-0">+{e.coins}</span>
+                    <span className="font-body text-[9px] text-dim shrink-0 tabnum">
+                      заход {e.run} · {new Date(e.at).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          {/* сброс */}
+          <section className="p-3.5 bg-panel border border-red2/40 cut-sm flex items-center justify-between gap-3">
+            <div>
+              <div className="font-disp text-sm text-red2">СБРОС ПРОГРЕССА</div>
+              <div className="font-body text-[11px] text-dim">Монеты, прокачка, задания и журнал — в ноль</div>
+            </div>
+            {armed ? (
+              <div className="flex gap-2">
+                <button
+                  onClick={() => {
+                    onReset();
+                    setArmed(false);
+                  }}
+                  className="cut-sm px-3 py-2 font-disp text-xs bg-red2 text-[#2a0508]"
+                >
+                  ТОЧНО СБРОС
+                </button>
+                <button onClick={() => setArmed(false)} className="btn-ghost cut-sm px-3 py-2 text-xs">
+                  ОТМЕНА
+                </button>
+              </div>
+            ) : (
+              <button onClick={() => setArmed(true)} className="btn-ghost cut-sm px-3 py-2 text-xs text-red2">
+                СБРОСИТЬ
+              </button>
+            )}
+          </section>
+        </div>
+      </div>
+    </div>
   );
 }

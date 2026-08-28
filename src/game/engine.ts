@@ -1,5 +1,6 @@
 // Чистая логика доски: матчи, спец-фигуры, цепные активации, гравитация.
-// Движок мутирует grid и возвращает список анимационных шагов (Step[]).
+// Движок мутирует grid и возвращает список анимационных шагов (Step[]),
+// а вместе с ними — события (EngineEvent[]) для экономики монет и журнала.
 import {
   COLS,
   NCOLORS,
@@ -11,6 +12,7 @@ import {
   type Cell,
   type Dir,
   type Drop,
+  type EngineEvent,
   type Grid,
   type Kind,
   type Piece,
@@ -171,7 +173,6 @@ export class Engine {
           if (r2 >= ROWS || c2 >= COLS) continue;
           const q = g[r2][c2];
           if (!q) continue;
-          // звезда матчится с чем угодно, две молнии рванут при соединении
           if (p.kind === "star" || q.kind === "star") return true;
           if (isBolt(p.kind) && isBolt(q.kind)) return true;
           g[r][c] = q;
@@ -213,13 +214,11 @@ export class Engine {
     const steps: Step[] = [{ t: "swap", a, b, back: false }];
 
     if (starInvolved) {
-      // после свапа pa стоит на b, pb — на a
       const starPos = pa.kind === "star" ? b : a;
       const otherPos = pa.kind === "star" ? a : b;
       const other = this.grid[otherPos.r][otherPos.c]!;
       this.starBlast(steps, starPos, other);
     } else if (boltPair) {
-      // две молнии: активируются обе (игрок соединил их вручную)
       this.boltCombo(steps, [b, a]);
     } else {
       this.cascade(steps, b);
@@ -250,15 +249,19 @@ export class Engine {
   /**
    * Очередь активаций: молнии бьют по линиям, уничтоженные молнии активируются
    * сами (цепная реакция), звёзды, задетые лучом, взрывают самый частый цвет.
+   * Считает события для экономики.
    */
   private processQueue(
     destroy: Set<number>,
     q: Cell[],
     beams: Beam[],
     starBeams: StarBeam[],
+    events: EngineEvent[],
     opts: { wipe?: boolean } = {}
   ): void {
     const fired = new Set<number>();
+    let boltsFired = 0;
+    let starsByBeam = 0;
     while (q.length) {
       const cell = q.shift()!;
       const p = this.grid[cell.r][cell.c];
@@ -266,7 +269,8 @@ export class Engine {
       fired.add(p.id);
 
       if (p.kind === "star") {
-        if (opts.wipe) continue; // при полном стирании взрывать цвета бессмысленно
+        if (opts.wipe) continue;
+        starsByBeam++;
         const color = this.mostCommonColor();
         const to: Cell[] = [];
         for (let r = 0; r < ROWS; r++) {
@@ -286,6 +290,7 @@ export class Engine {
       }
 
       if (!isBolt(p.kind)) continue;
+      boltsFired++;
       const dirs: Dir[] = p.kind === "lineH" ? ["h"] : p.kind === "lineV" ? ["v"] : ["h", "v"];
       for (const dir of dirs) {
         beams.push({ r: cell.r, c: cell.c, dir });
@@ -304,14 +309,17 @@ export class Engine {
         }
       }
     }
+    if (boltsFired > 0) events.push({ t: "bolts", n: boltsFired });
+    if (starsByBeam > 0) events.push({ t: "starBeams", n: starsByBeam });
   }
 
   private boltCombo(steps: Step[], positions: Cell[]): void {
     const destroy = new Set<number>(positions.map((p) => keyOf(p.r, p.c)));
     const beams: Beam[] = [];
     const starBeams: StarBeam[] = [];
-    this.processQueue(destroy, [...positions], beams, starBeams);
-    this.pushDestroy(steps, destroy, beams, starBeams, [], 1, false);
+    const events: EngineEvent[] = [];
+    this.processQueue(destroy, [...positions], beams, starBeams, events);
+    this.pushDestroy(steps, destroy, beams, starBeams, [], 1, false, events);
     this.applyDestroy(destroy, []);
     steps.push(this.gravity());
     this.cascade(steps, null);
@@ -321,6 +329,7 @@ export class Engine {
     const destroy = new Set<number>([keyOf(starPos.r, starPos.c)]);
     const beams: Beam[] = [];
     const starBeams: StarBeam[] = [];
+    const events: EngineEvent[] = [];
     const q: Cell[] = [];
 
     if (other.kind === "star") {
@@ -332,8 +341,9 @@ export class Engine {
           if (p && isBolt(p.kind)) q.push({ r, c });
         }
       }
-      this.processQueue(destroy, q, beams, starBeams, { wipe: true });
-      this.pushDestroy(steps, destroy, beams, starBeams, [], 1, true);
+      this.processQueue(destroy, q, beams, starBeams, events, { wipe: true });
+      events.push({ t: "starStar", n: destroy.size }, { t: "wipe", n: destroy.size });
+      this.pushDestroy(steps, destroy, beams, starBeams, [], 1, true, events);
     } else {
       const color = other.color;
       const to: Cell[] = [];
@@ -348,8 +358,8 @@ export class Engine {
         }
       }
       starBeams.push({ from: { r: starPos.r, c: starPos.c }, to });
-      this.processQueue(destroy, q, beams, starBeams);
-      this.pushDestroy(steps, destroy, beams, starBeams, [], 1, false);
+      this.processQueue(destroy, q, beams, starBeams, events);
+      this.pushDestroy(steps, destroy, beams, starBeams, [], 1, false, events);
     }
     this.applyDestroy(destroy, []);
     steps.push(this.gravity());
@@ -363,7 +373,8 @@ export class Engine {
     starBeams: StarBeam[],
     spawns: SpawnAt[],
     combo: number,
-    wipe: boolean
+    wipe: boolean,
+    events: EngineEvent[]
   ): void {
     const pops: Pop[] = [...destroy].map((k) => {
       const { r, c } = cellOf(k);
@@ -375,7 +386,7 @@ export class Engine {
       (destroy.size * 45 + beams.length * 130 + starCells * 70 + (wipe ? destroy.size * 25 : 0)) * combo
     );
     const shake = Math.min(4 + beams.length * 3 + (starBeams.length ? 5 : 0) + (wipe ? 10 : 0), 22);
-    steps.push({ t: "destroy", pops, beams, starBeams, spawns: [...spawns], score, combo, shake, wipe });
+    steps.push({ t: "destroy", pops, beams, starBeams, spawns: [...spawns], score, combo, shake, wipe, events });
   }
 
   private applyDestroy(destroy: Set<number>, spawns: SpawnAt[]): void {
@@ -400,28 +411,28 @@ export class Engine {
       const destroy = new Set<number>();
       const spawns: SpawnAt[] = [];
       const q: Cell[] = [];
+      const events: EngineEvent[] = [];
+      let maxRunAll = 0;
 
       for (const g of groups) {
         g.cells.forEach((k) => destroy.add(k));
         const allRuns = [...g.h, ...g.v];
         const maxRun = Math.max(...allRuns.map((r) => r.length));
+        maxRunAll = Math.max(maxRunAll, maxRun);
         let kind: Kind | null = null;
         let at: Cell | null = null;
 
         const preferIn = prefer && g.cells.has(keyOf(prefer.r, prefer.c)) ? prefer : null;
 
         if (maxRun >= 5) {
-          // 5 в ряд → ЗВЕЗДА
           kind = "star";
           const longest = allRuns.reduce((a, b) => (b.length > a.length ? b : a));
           at = preferIn ?? longest[Math.floor(longest.length / 2)];
         } else if (g.h.length > 0 && g.v.length > 0) {
-          // пересечение горизонтали и вертикали → ДВОЙНАЯ МОЛНИЯ
           kind = "cross";
           const hset = new Set(g.h.flat().map((p) => keyOf(p.r, p.c)));
           at = g.v.flat().find((p) => hset.has(keyOf(p.r, p.c))) ?? cellOf([...g.cells][0]);
         } else if (maxRun === 4) {
-          // 4 в ряд → молния вдоль направления линии
           kind = g.h.length > 0 ? "lineH" : "lineV";
           const run = allRuns[0];
           at = preferIn ?? run[Math.floor(run.length / 2)];
@@ -430,8 +441,11 @@ export class Engine {
         if (kind && at) {
           const src = this.grid[at.r][at.c]!;
           spawns.push({ r: at.r, c: at.c, color: src.color, kind });
+          events.push({ t: "made", kind });
         }
       }
+
+      if (maxRunAll >= 3) events.push({ t: "runLen", n: maxRunAll });
 
       // молнии, попавшие в комбо, активируются
       destroy.forEach((k) => {
@@ -442,12 +456,12 @@ export class Engine {
 
       const beams: Beam[] = [];
       const starBeams: StarBeam[] = [];
-      this.processQueue(destroy, q, beams, starBeams);
+      this.processQueue(destroy, q, beams, starBeams, events);
 
       // клетки, где рождаются спец-фигуры, не разрушаются
       spawns.forEach((s) => destroy.delete(keyOf(s.r, s.c)));
 
-      this.pushDestroy(steps, destroy, beams, starBeams, spawns, combo, false);
+      this.pushDestroy(steps, destroy, beams, starBeams, spawns, combo, false, events);
       this.applyDestroy(destroy, spawns);
       steps.push(this.gravity());
       prefer = null;
@@ -469,7 +483,7 @@ export class Engine {
           write--;
         }
       }
-      const empty = write + 1; // сколько новых фигур упадёт сверху
+      const empty = write + 1;
       for (let r = write; r >= 0; r--) {
         const p = mk(this.rand(NCOLORS));
         this.grid[r][c] = p;

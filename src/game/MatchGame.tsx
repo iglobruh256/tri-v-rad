@@ -1,50 +1,60 @@
-// Игровой экран: canvas-рендер, анимации шагов движка, ввод, HUD, оверлеи.
-import { useEffect, useRef, useState } from "react";
+// Экран боя: canvas-рендер поля 10×10, анимации шагов движка,
+// экономика монет (интервалы очков, создания, задания, экзотика), HUD, пауза, итоги.
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Engine } from "./engine";
-import { sfx } from "./audio";
-import { drawGem, roundedRectPath } from "./draw";
 import {
   COLS,
-  ROWS,
   GEM_COLORS,
-  VOLT,
+  ROWS,
   clamp,
-  lerp,
   easeInQuad,
-  easeInOutQuad,
   easeOutBack,
   easeOutQuad,
+  lerp,
   type Cell,
-  type Dir,
+  type Drop,
+  type EngineEvent,
+  type Grid,
   type Kind,
   type Piece,
+  type Pop,
+  type StarBeam,
   type Step,
 } from "./core";
-import { movesFor, targetFor, xpNeed, type ApplyOutcome, type RunResult, type SaveData } from "./meta";
+import { drawGem, drawStarShape, roundedRectPath } from "./draw";
+import { sfx } from "./audio";
+import {
+  BOLT_COINS,
+  CROSS_COINS,
+  INTERVAL_COINS,
+  SCORE_INTERVAL,
+  STAR_COINS,
+  WIN_BONUS,
+  WIN_BONUS_PER_MOVE,
+  makeQuest,
+  questReward,
+  type ExoticEntry,
+  type Quest,
+} from "./meta";
 
-// ── визуальные структуры ────────────────────────────────
-interface VP {
-  id: number;
-  color: number;
-  kind: Kind;
-  x: number; // в клетках (float во время анимаций)
-  y: number;
-  birth: number;
-  landAt: number;
-  seed: number;
-}
+// ── типы анимаций ───────────────────────────────────────
+type Anim =
+  | { kind: "swap"; a: Cell; b: Cell; back: boolean; vpA: Piece; vpB: Piece; t0: number; dur: number }
+  | { kind: "die"; t0: number; dur: number; pops: Pop[]; spawns: { r: number; c: number; color: number; kind: Kind }[] }
+  | { kind: "fall"; t0: number; dur: number; drops: Drop[] }
+  | { kind: "shuffle"; t0: number; dur: number; from: Map<number, { r: number; c: number }> };
 
 interface Particle {
   x: number;
   y: number;
   vx: number;
   vy: number;
+  life: number;
+  maxLife: number;
   size: number;
+  color: string;
   rot: number;
   vr: number;
-  color: string;
-  born: number;
-  life: number;
   grav: number;
 }
 
@@ -53,474 +63,519 @@ interface FloatText {
   y: number;
   text: string;
   color: string;
-  born: number;
+  t0: number;
   life: number;
   size: number;
+  outline?: boolean;
 }
 
-interface BeamFx {
+interface BoltFx {
   r: number;
   c: number;
-  dir: Dir;
-  delay: number;
-}
-
-interface StarFx {
-  from: Cell;
-  to: Cell[];
-  delay: number;
-}
-
-interface DropAnim {
-  id: number;
-  vp: VP;
-  fromR: number;
-  toR: number;
-  c: number;
+  dir: "h" | "v";
+  t0: number;
   dur: number;
 }
 
-interface Anim {
-  step: Step;
-  t: number;
+interface Ring {
+  x: number;
+  y: number;
+  t0: number;
   dur: number;
-  vpA?: VP;
-  vpB?: VP;
-  dieMap?: Map<number, number>;
-  beamFx?: BeamFx[];
-  starFx?: StarFx[];
-  drops?: DropAnim[];
-  posMap?: Map<number, { x: number; y: number }>;
-  midDone?: boolean;
+  color: string;
+  maxR: number;
+  lw: number;
 }
 
-interface Vis {
-  grid: (VP | null)[][];
-  byId: Map<number, VP>;
+interface Flash {
+  t0: number;
+  dur: number;
+  alpha: number;
+  color: string;
 }
 
-interface BannerState {
-  text: string;
-  cls: string;
-  key: number;
+export interface RunInfo {
+  num: number;
+  moves: number;
+  target: number;
+  bonusMoves: number; // промо-бонус, уже включён в moves
 }
 
-type Status = "playing" | "paused" | "ended";
+export interface RunEnd {
+  score: number;
+  won: boolean;
+  coins: number;
+  quest: Quest;
+  exotics: ExoticEntry[];
+}
 
 interface Props {
-  meta: SaveData;
-  outcome: ApplyOutcome | null;
-  onEnd: (r: RunResult) => void;
-  onRestart: () => void;
+  run: RunInfo;
+  quest: Quest;
+  coinMultiplier: number;
+  muted: boolean;
+  onToggleMute: () => void;
+  onOpenSettings: () => void;
+  onFinish: (r: RunEnd) => void;
   onExit: () => void;
 }
 
-const PAD_RATIO = 0.028;
+// награды за экзотические ситуации (базовые, до магнита)
+const EXOTIC_REWARDS = {
+  chain: 20,
+  starBeam: 18,
+  megaRun: 15,
+  starStar: 30,
+  doubleForge: 25,
+  bigBoom: 20,
+  comboMaster: 15,
+} as const;
 
-export default function MatchGame({ meta, outcome, onEnd, onRestart, onExit }: Props) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const wrapRef = useRef<HTMLDivElement>(null);
+export default function MatchGame({
+  run,
+  quest: initialQuest,
+  coinMultiplier,
+  muted,
+  onToggleMute,
+  onOpenSettings,
+  onFinish,
+  onExit,
+}: Props) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const boardWrapRef = useRef<HTMLDivElement | null>(null);
 
-  const [engine] = useState(() => new Engine());
+  const [scoreUi, setScoreUi] = useState(0);
+  const [movesUi, setMovesUi] = useState(run.moves);
+  const [coinsUi, setCoinsUi] = useState(0);
+  const [questUi, setQuestUi] = useState<Quest>(initialQuest);
+  const [paused, setPaused] = useState(false);
+  const [result, setResult] = useState<RunEnd | null>(null);
+  const [promoToast, setPromoToast] = useState(run.bonusMoves > 0);
 
-  // параметры забега фиксируются в момент старта (дальше meta может обновиться)
-  const runRef = useRef<{ target: number; moves: number; runNo: number; level: number } | null>(null);
-  if (!runRef.current) {
-    runRef.current = {
-      target: targetFor(meta.runs + 1),
-      moves: movesFor(meta.level),
-      runNo: meta.runs + 1,
-      level: meta.level,
-    };
-  }
-  const run = runRef.current;
-
-  const [score, setScore] = useState(0);
-  const [movesLeft, setMovesLeft] = useState(run.moves);
-  const [status, setStatus] = useState<Status>("playing");
-  const [banner, setBanner] = useState<BannerState | null>(null);
-  const [toast, setToast] = useState<{ text: string; key: number } | null>(null);
-  const [muted, setMuted] = useState(sfx.isMuted());
-
-  // refs для цикла
-  const visRef = useRef<Vis | null>(null);
-  const queueRef = useRef<Step[]>([]);
-  const animRef = useRef<Anim | null>(null);
-  const particlesRef = useRef<Particle[]>([]);
-  const floatsRef = useRef<FloatText[]>([]);
-  const shakeRef = useRef(0);
-  const flashRef = useRef(0);
-  const scoreRef = useRef(0);
-  const movesRef = useRef(run.moves);
-  const statusRef = useRef<Status>("playing");
-  const endPendingRef = useRef(false);
-  const endAtRef = useRef(0);
-  const goalDoneRef = useRef(false);
-  const selectedRef = useRef<Cell | null>(null);
-  const cursorRef = useRef<Cell>({ r: 3, c: 3 });
-  const kbRef = useRef(false);
-  const dragRef = useRef<{ cell: Cell; x: number; y: number; done: boolean } | null>(null);
-  const layoutRef = useRef({ size: 300, pad: 10, cell: 35 });
-  const onEndRef = useRef(onEnd);
-  onEndRef.current = onEnd;
-
-  const setStatusBoth = (s: Status) => {
-    statusRef.current = s;
-    setStatus(s);
-  };
-
-  // ── вспомогательные ────────────────────────────────────
-  const makeVP = (p: Piece, c: number, r: number, now: number): VP => ({
-    id: p.id,
-    color: p.color,
-    kind: p.kind,
-    x: c,
-    y: r,
-    birth: now,
-    landAt: -9999,
-    seed: (p.id * 2654435761) % 97,
+  // ── refs движка/рендера ──
+  const st = useRef({
+    engine: new Engine(),
+    anim: null as Anim | null,
+    queue: [] as Step[],
+    selected: null as Cell | null,
+    hover: null as Cell | null,
+    score: 0,
+    movesLeft: run.moves,
+    particles: [] as Particle[],
+    floats: [] as FloatText[],
+    bolts: [] as BoltFx[],
+    rings: [] as Ring[],
+    flashes: [] as Flash[],
+    shake: 0,
+    cell: 48,
+    ox: 0,
+    oy: 0,
+    W: 320,
+    H: 320,
+    drag: null as { cell: Cell; x: number; y: number } | null,
+    lastInputWasSwap: false,
+    dead: false,
+    prevGrid: null as Grid | null,
+    // экономика
+    coins: 0,
+    mult: coinMultiplier,
+    lastInterval: 0,
+    quest: { ...initialQuest },
+    swapEvents: [] as EngineEvent[],
+    swapMaxDestroy: 0,
+    swapMaxCombo: 0,
+    exoticsRun: [] as ExoticEntry[],
+    finished: false,
+    pendingResult: null as RunEnd | null,
   });
 
-  const ensureVis = (now: number): Vis => {
-    if (!visRef.current) {
-      const grid: (VP | null)[][] = Array.from({ length: ROWS }, () => Array<VP | null>(COLS).fill(null));
-      const byId = new Map<number, VP>();
-      engine.grid.forEach((row, r) =>
-        row.forEach((p, c) => {
-          if (p) {
-            const vp = makeVP(p, c, r, now - 1000);
-            byId.set(p.id, vp);
-            grid[r][c] = vp;
-          }
-        })
-      );
-      visRef.current = { grid, byId };
+  useEffect(() => {
+    if (promoToast) {
+      const t = setTimeout(() => setPromoToast(false), 3200);
+      return () => clearTimeout(t);
     }
-    return visRef.current;
+  }, [promoToast]);
+
+  // ── вспомогательные ────────────────────────────────────
+  const cellCenter = (r: number, c: number): { x: number; y: number } => {
+    const s = st.current;
+    return { x: s.ox + c * s.cell + s.cell / 2, y: s.oy + r * s.cell + s.cell / 2 };
   };
 
-  const syncGrid = () => {
-    const vis = visRef.current!;
-    const now = performance.now();
-    for (let r = 0; r < ROWS; r++) {
-      for (let c = 0; c < COLS; c++) {
-        const p = engine.grid[r][c];
-        if (p) {
-          let vp = vis.byId.get(p.id);
-          if (!vp) {
-            vp = makeVP(p, c, r, now);
-            vis.byId.set(p.id, vp);
-          }
-          vp.x = c;
-          vp.y = r;
-          vis.grid[r][c] = vp;
-        } else {
-          vis.grid[r][c] = null;
-        }
-      }
-    }
+  const addFloat = (r: number, c: number, text: string, color: string, size = 18, outline = false): void => {
+    const p = cellCenter(r, c);
+    st.current.floats.push({ x: p.x, y: p.y, text, color, t0: performance.now(), life: 1100, size, outline });
   };
 
-  const cellPx = (c: number, r: number) => {
-    const { pad, cell } = layoutRef.current;
-    return { x: pad + (c + 0.5) * cell, y: pad + (r + 0.5) * cell };
-  };
-
-  const burst = (x: number, y: number, color: string, n: number, speed: number, now: number, life = 520) => {
-    const arr = particlesRef.current;
+  const burst = (r: number, c: number, color: string, n: number, speed = 3.2): void => {
+    const p = cellCenter(r, c);
+    const s = st.current;
     for (let i = 0; i < n; i++) {
       const a = Math.random() * Math.PI * 2;
       const v = speed * (0.35 + Math.random() * 0.75);
-      arr.push({
-        x,
-        y,
+      s.particles.push({
+        x: p.x,
+        y: p.y,
         vx: Math.cos(a) * v,
-        vy: Math.sin(a) * v - speed * 0.25,
-        size: 2.5 + Math.random() * 4,
-        rot: Math.random() * Math.PI,
-        vr: (Math.random() - 0.5) * 0.02,
+        vy: Math.sin(a) * v - 1.2,
+        life: 0,
+        maxLife: 420 + Math.random() * 380,
+        size: 2.5 + Math.random() * 3.5,
         color,
-        born: now,
-        life: life * (0.7 + Math.random() * 0.6),
-        grav: 0.0014,
+        rot: Math.random() * Math.PI,
+        vr: (Math.random() - 0.5) * 0.3,
+        grav: 0.0045,
       });
     }
-    if (arr.length > 650) arr.splice(0, arr.length - 650);
   };
 
-  const showBanner = (text: string, cls: string) => setBanner({ text, cls, key: Date.now() + Math.random() });
+  const addCoins = (n: number): number => {
+    const gained = Math.max(1, Math.round(n * st.current.mult));
+    st.current.coins += gained;
+    setCoinsUi(st.current.coins);
+    return gained;
+  };
 
-  // ── шаги анимаций ──────────────────────────────────────
-  const startStep = (step: Step, now: number) => {
-    const vis = visRef.current!;
-    const anim: Anim = { step, t: 0, dur: 200 };
+  const logExotic = (name: string, detail: string, base: number, x: number, y: number): void => {
+    const gained = addCoins(base);
+    st.current.exoticsRun.push({
+      id: Date.now() + Math.floor(Math.random() * 1000),
+      name,
+      detail,
+      coins: gained,
+      run: run.num,
+      at: Date.now(),
+    });
+    st.current.floats.push({
+      x,
+      y,
+      text: `${name}! +${gained}`,
+      color: "#ff5ed2",
+      t0: performance.now(),
+      life: 1600,
+      size: Math.round(st.current.cell * 0.42),
+      outline: true,
+    });
+  };
 
+  /** Разбор накопленных за ход событий: монеты + журнал экзотики */
+  const evalSwapEvents = (): void => {
+    const s = st.current;
+    const ev = s.swapEvents;
+    s.swapEvents = [];
+    let bolts = 0;
+    let starBeams = 0;
+    let maxRun = 0;
+    let made = 0;
+    let starStarN = 0;
+    ev.forEach((e) => {
+      if (e.t === "bolts") bolts = Math.max(bolts, e.n);
+      else if (e.t === "starBeams") starBeams += e.n;
+      else if (e.t === "runLen") maxRun = Math.max(maxRun, e.n);
+      else if (e.t === "made") made++;
+      else if (e.t === "starStar") starStarN = e.n;
+    });
+    const cx = s.W / 2;
+    const cy = s.H * 0.3;
+    let y = cy;
+    const put = (name: string, detail: string, base: number): void => {
+      logExotic(name, detail, base, cx, y);
+      y += s.cell * 0.62;
+    };
+    let any = false;
+    if (starStarN > 0) {
+      put("АННИГИЛЯЦИЯ", `две звезды стёрли ${starStarN} фигур`, EXOTIC_REWARDS.starStar);
+      any = true;
+    }
+    if (bolts >= 3) {
+      put("ЦЕПНАЯ РЕАКЦИЯ", `${bolts} молний за один ход`, EXOTIC_REWARDS.chain);
+      any = true;
+    }
+    if (starBeams >= 1) {
+      put("ЗВЕЗДА ПОД НАПРЯЖЕНИЕМ", `молния зацепила ${starBeams} звезду`, EXOTIC_REWARDS.starBeam);
+      any = true;
+    }
+    if (made >= 2) {
+      put("ДВОЙНАЯ КУЗНЯ", `${made} спец-фигуры за один ход`, EXOTIC_REWARDS.doubleForge);
+      any = true;
+    }
+    if (maxRun >= 6) {
+      put("МЕГА-РЯД", `линия из ${maxRun} фигур`, EXOTIC_REWARDS.megaRun);
+      any = true;
+    }
+    if (s.swapMaxDestroy >= 40) {
+      put("БОЛЬШОЙ ВЗРЫВ", `${s.swapMaxDestroy} фигур за один шаг`, EXOTIC_REWARDS.bigBoom);
+      any = true;
+    }
+    if (s.swapMaxCombo >= 4) {
+      put("КОМБО-МАСТЕР", `комбо ×${s.swapMaxCombo}`, EXOTIC_REWARDS.comboMaster);
+      any = true;
+    }
+    if (any) sfx.exotic();
+    s.swapMaxDestroy = 0;
+    s.swapMaxCombo = 0;
+  };
+
+  const finish = (won: boolean): void => {
+    const s = st.current;
+    if (s.finished) return;
+    s.finished = true;
+    let coins = s.coins;
+    if (won) {
+      const bonus = addCoins(WIN_BONUS + s.movesLeft * WIN_BONUS_PER_MOVE);
+      coins = s.coins; // addCoins уже обновил счётчик
+      void bonus;
+    }
+    sfx.unlock();
+    if (won) sfx.win();
+    else sfx.lose();
+    s.pendingResult = { score: s.score, won, coins, quest: { ...s.quest }, exotics: [...s.exoticsRun] };
+    setTimeout(() => setResult(s.pendingResult), 950);
+  };
+
+  const endRun = useCallback(
+    (won: boolean) => finish(won),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
+  // ── потребление шагов движка ──────────────────────────
+  const applyStep = (step: Step): void => {
+    const s = st.current;
+    const now = performance.now();
     if (step.t === "swap") {
-      anim.dur = step.back ? 340 : 170;
-      anim.vpA = vis.grid[step.a.r][step.a.c] ?? undefined;
-      anim.vpB = vis.grid[step.b.r][step.b.c] ?? undefined;
-      if (step.back) sfx.bad();
-      else sfx.swap();
-    } else if (step.t === "destroy") {
-      const dieMap = new Map<number, number>();
-      step.pops.forEach((pop, i) => {
-        const vp = vis.grid[pop.r][pop.c];
-        if (vp) dieMap.set(vp.id, Math.min(i, 24) * 13);
-      });
-      anim.dieMap = dieMap;
-      anim.dur = 300 + Math.min(step.pops.length, 24) * 13;
-      anim.beamFx = step.beams.map((b, i) => ({ ...b, delay: 50 + i * 55 }));
-      anim.starFx = step.starBeams.map((s, i) => ({ ...s, delay: 30 + i * 70 }));
-      shakeRef.current = Math.max(shakeRef.current, step.shake);
-      if (step.wipe) flashRef.current = 0.85;
-
-      // частицы по попам
-      step.pops.forEach((pop, i) => {
-        const { x, y } = cellPx(pop.c, pop.r);
-        const col = pop.kind === "star" ? "#ffd64d" : (GEM_COLORS[pop.color] ?? GEM_COLORS[0]).base;
-        setTimeout(() => {
-          burst(x, y, col, pop.kind === "star" ? 16 : 7, 0.16 * layoutRef.current.cell, performance.now());
-        }, Math.min(i, 24) * 13);
-      });
-      // искры вдоль лучей
-      step.beams.forEach((b) => {
-        const { pad, cell } = layoutRef.current;
-        const n = 10;
-        for (let i = 0; i < n; i++) {
-          const x = b.dir === "h" ? pad + (i / (n - 1)) * cell * COLS : pad + (b.c + 0.5) * cell;
-          const y = b.dir === "h" ? pad + (b.r + 0.5) * cell : pad + (i / (n - 1)) * cell * ROWS;
-          burst(x, y, VOLT, 2, 0.1 * cell, now + 60, 420);
+      const pa = s.engine.grid[step.a.r][step.a.c];
+      const pb = s.engine.grid[step.b.r][step.b.c];
+      if (!pa || !pb) return;
+      s.anim = {
+        kind: "swap",
+        a: step.a,
+        b: step.b,
+        back: step.back,
+        vpA: step.back ? pb : pa,
+        vpB: step.back ? pa : pb,
+        t0: now,
+        dur: step.back ? 170 : 150,
+      };
+      return;
+    }
+    if (step.t === "destroy") {
+      const dieMap = new Map<number, Pop>();
+      step.pops.forEach((p) => {
+        const gp = s.engine.grid[p.r][p.c];
+        if (gp) {
+          dieMap.set(gp.id, p);
+          burst(p.r, p.c, GEM_COLORS[p.color]?.base ?? "#ffffff", p.kind === "normal" ? 8 : 14, p.kind === "normal" ? 3 : 4.2);
         }
       });
+      step.spawns.forEach((sp) => {
+        const gp = s.engine.grid[sp.r][sp.c];
+        if (gp) dieMap.delete(gp.id);
+      });
 
-      if (step.pops.length) sfx.pop(step.combo);
-      if (step.beams.length) sfx.beam();
-      if (step.starBeams.length) sfx.star();
-      if (step.wipe) sfx.wipe();
+      // очки
+      s.score += step.score;
+      setScoreUi(s.score);
       if (step.combo >= 2) {
         sfx.combo(step.combo);
-        showBanner(`КОМБО ×${step.combo}`, step.combo >= 4 ? "text-mag" : "text-volt");
+        addFloat(step.pops[0]?.r ?? 4, step.pops[0]?.c ?? 4, `КОМБО ×${step.combo}`, "#ff5ed2", Math.round(s.cell * 0.42), true);
       }
 
-      scoreRef.current += step.score;
-      setScore(scoreRef.current);
-      // всплывающие очки
-      if (step.pops.length) {
-        let sx = 0;
-        let sy = 0;
-        step.pops.forEach((p) => {
-          const pt = cellPx(p.c, p.r);
-          sx += pt.x;
-          sy += pt.y;
-        });
-        floatsRef.current.push({
-          x: sx / step.pops.length,
-          y: sy / step.pops.length,
-          text: `+${step.score}`,
-          color: step.combo >= 2 ? "#ffe600" : "#e8ecff",
-          born: now,
-          life: 850,
-          size: clamp(14 + step.score / 40, 15, 30),
-        });
+      // монеты за интервалы очков
+      const interval = Math.floor(s.score / SCORE_INTERVAL);
+      if (interval > s.lastInterval) {
+        const gained = addCoins((interval - s.lastInterval) * INTERVAL_COINS);
+        s.lastInterval = interval;
+        sfx.coin();
+        addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2), `+${gained} МОНЕТ`, "#ffb424", Math.round(s.cell * 0.36), true);
       }
-      if (!goalDoneRef.current && scoreRef.current >= run.target) {
-        goalDoneRef.current = true;
-        showBanner("ЦЕЛЬ ВЗЯТА!", "text-grn");
-        sfx.goal();
-        const { size } = layoutRef.current;
-        for (let i = 0; i < 70; i++) {
-          burst(
-            Math.random() * size,
-            Math.random() * size * 0.4,
-            ["#ffe600", "#3fa9ff", "#ff5ed2", "#3ce06c"][i % 4],
-            1,
-            0.22 * layoutRef.current.cell,
-            now,
-            900
-          );
+
+      // монеты за создание спец-фигур
+      let createdCoins = 0;
+      step.spawns.forEach((sp) => {
+        if (sp.kind === "lineH" || sp.kind === "lineV") createdCoins += BOLT_COINS;
+        else if (sp.kind === "cross") createdCoins += CROSS_COINS;
+        else if (sp.kind === "star") createdCoins += STAR_COINS;
+      });
+      if (createdCoins > 0) {
+        const gained = addCoins(createdCoins);
+        const at = step.spawns[0];
+        addFloat(at.r, at.c, `+${gained}`, "#ffb424", Math.round(s.cell * 0.34), true);
+        sfx.coin();
+      }
+
+      // задание: разбить фигуры нужного цвета
+      let q = s.quest;
+      const hit = step.pops.filter((p) => p.color === q.color).length;
+      if (hit > 0) {
+        const progress = Math.min(q.goal, q.progress + hit);
+        if (progress >= q.goal) {
+          const reward = questReward(q.tier);
+          const gained = addCoins(reward);
+          sfx.quest();
+          addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2) - 1, "ЗАДАНИЕ ВЫПОЛНЕНО!", "#3ce06c", Math.round(s.cell * 0.44), true);
+          addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2), `+${gained} МОНЕТ`, "#ffb424", Math.round(s.cell * 0.38), true);
+          q = makeQuest(q.tier + 1, q.color);
+        } else {
+          q = { ...q, progress };
         }
+        s.quest = q;
+        setQuestUi(q);
       }
-    } else if (step.t === "fall") {
-      const drops: DropAnim[] = [];
-      step.drops.forEach((d) => {
-        let vp = vis.byId.get(d.id);
-        if (!vp) {
-          const p: Piece = { id: d.id, color: d.color, kind: d.kind };
-          vp = makeVP(p, d.c, d.fromR, now);
-          vis.byId.set(d.id, vp);
-        }
-        drops.push({ id: d.id, vp, fromR: d.fromR, toR: d.toR, c: d.c, dur: 110 + (d.toR - d.fromR) * 52 });
-      });
-      anim.drops = drops;
-      anim.posMap = new Map();
-      anim.dur = drops.reduce((m, d) => Math.max(m, d.dur), 120);
-      if (drops.length) sfx.land();
-    } else if (step.t === "shuffle") {
-      anim.dur = 380;
-    }
 
-    animRef.current = anim;
-  };
+      // экзотика: копим события хода
+      step.events.forEach((e) => s.swapEvents.push(e));
+      s.swapMaxDestroy = Math.max(s.swapMaxDestroy, step.pops.length);
+      s.swapMaxCombo = Math.max(s.swapMaxCombo, step.combo);
 
-  const commitStep = (anim: Anim, now: number) => {
-    const vis = visRef.current!;
-    const step = anim.step;
-    if (step.t === "destroy") {
-      anim.dieMap?.forEach((_d, id) => vis.byId.delete(id));
-      step.spawns.forEach((s) => {
-        const p = engine.grid[s.r][s.c];
-        if (p && !vis.byId.has(p.id)) vis.byId.set(p.id, makeVP(p, s.c, s.r, now));
+      // лучи
+      step.beams.forEach((b) => {
+        s.bolts.push({ r: b.r, c: b.c, dir: b.dir, t0: now + 60, dur: 340 });
+        burst(b.r, b.c, "#ffe600", 10, 4.5);
       });
-    }
-    if (step.t === "fall" && anim.drops) {
-      anim.drops.forEach((d) => {
-        d.vp.landAt = now;
-      });
-    }
-    syncGrid();
-  };
+      if (step.beams.length) sfx.beam();
 
-  const finishRun = () => {
-    if (statusRef.current === "ended") return;
-    const res: RunResult = {
-      score: scoreRef.current,
-      won: scoreRef.current >= run.target,
-      movesLeft: movesRef.current,
-    };
-    setStatusBoth("ended");
-    if (res.won) sfx.win();
-    else sfx.lose();
-    onEndRef.current(res);
+      // лучи звезды
+      step.starBeams.forEach((sb) => {
+        const from = cellCenter(sb.from.r, sb.from.c);
+        s.rings.push({ x: from.x, y: from.y, t0: now + 40, dur: 520, color: "#ffd64d", maxR: s.cell * 6.5, lw: 5 });
+        sb.to.forEach((t) => {
+          const to = cellCenter(t.r, t.c);
+          const dist = Math.max(1, Math.hypot(to.x - from.x, to.y - from.y));
+          const n = Math.min(14, 4 + Math.round(dist / s.cell));
+          for (let i = 0; i < n; i++) {
+            const t2 = i / n;
+            s.particles.push({
+              x: from.x,
+              y: from.y,
+              vx: ((to.x - from.x) / dist) * (dist / 320) * (0.9 + Math.random() * 0.3),
+              vy: ((to.y - from.y) / dist) * (dist / 320) * (0.9 + Math.random() * 0.3),
+              life: 0,
+              maxLife: 300 + t2 * 120,
+              size: 2 + Math.random() * 2.5,
+              color: "#ffe37a",
+              rot: 0,
+              vr: 0,
+              grav: 0,
+            });
+          }
+          burst(t.r, t.c, "#ffd64d", 6, 3.4);
+        });
+      });
+      if (step.starBeams.length) sfx.star();
+
+      if (step.wipe) {
+        s.flashes.push({ t0: now + 80, dur: 420, alpha: 0.85, color: "rgba(255,246,201,1)" });
+        sfx.wipe();
+        addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2) - 1, "СТЁРТО ВСЁ", "#fff6c9", Math.round(s.cell * 0.62), true);
+      }
+
+      s.shake = Math.max(s.shake, step.shake);
+      s.anim = { kind: "die", t0: now + 40, dur: 230, pops: step.pops, spawns: step.spawns };
+      return;
+    }
+    if (step.t === "fall") {
+      s.anim = { kind: "fall", t0: now, dur: 240, drops: step.drops };
+      return;
+    }
+    if (step.t === "shuffle") {
+      const from = new Map<number, { r: number; c: number }>();
+      s.prevGrid?.forEach((row, r) => row.forEach((p, c) => p && from.set(p.id, { r, c })));
+      s.prevGrid = null;
+      s.anim = { kind: "shuffle", t0: now, dur: 420, from };
+      addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2), "НЕТ ХОДОВ — ПЕРЕМЕШИВАЕМ", "#3fa9ff", Math.round(s.cell * 0.38), true);
+      sfx.shuffle();
+    }
   };
 
   // ── ввод ───────────────────────────────────────────────
-  const attemptSwap = (a: Cell, b: Cell) => {
-    if (statusRef.current !== "playing" || animRef.current || queueRef.current.length) return;
-    const out = engine.trySwap(a, b);
-    if (!out.steps.length) return;
-    selectedRef.current = null;
-    if (out.valid) {
-      const m = movesRef.current - 1;
-      movesRef.current = m;
-      setMovesLeft(m);
-      if (m <= 0) {
-        endPendingRef.current = true;
-        endAtRef.current = performance.now() + 500;
+  const trySwap = (a: Cell, b: Cell): void => {
+    const s = st.current;
+    if (s.anim || s.queue.length || s.finished || s.movesLeft <= 0 || paused || result) return;
+    if (Math.abs(a.r - b.r) + Math.abs(a.c - b.c) !== 1) return;
+    const { steps, valid } = s.engine.trySwap(a, b);
+    sfx.unlock();
+    if (steps.length) {
+      s.anim = null;
+      s.queue = steps;
+      s.selected = null;
+      s.lastInputWasSwap = true;
+      if (valid) {
+        s.movesLeft -= 1;
+        setMovesUi(s.movesLeft);
+        sfx.swap();
+      } else {
+        sfx.bad();
       }
     }
-    queueRef.current.push(...out.steps);
   };
 
-  const cellFromEvent = (e: { clientX: number; clientY: number }): { cell: Cell; px: number; py: number } | null => {
-    const canvas = canvasRef.current;
-    if (!canvas) return null;
-    const rect = canvas.getBoundingClientRect();
-    const px = e.clientX - rect.left;
-    const py = e.clientY - rect.top;
-    const { pad, cell } = layoutRef.current;
-    const c = Math.floor((px - pad) / cell);
-    const r = Math.floor((py - pad) / cell);
-    if (r < 0 || r >= ROWS || c < 0 || c >= COLS) return null;
-    return { cell: { r, c }, px, py };
+  const pointerCell = (e: { clientX: number; clientY: number }): Cell | null => {
+    const cv = canvasRef.current;
+    if (!cv) return null;
+    const rect = cv.getBoundingClientRect();
+    const s = st.current;
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const c = Math.floor((x - s.ox) / s.cell);
+    const r = Math.floor((y - s.oy) / s.cell);
+    if (r < 0 || c < 0 || r >= ROWS || c >= COLS) return null;
+    return { r, c };
   };
 
-  // ── главный цикл ───────────────────────────────────────
-  useEffect(() => {
-    const canvas = canvasRef.current!;
-    const wrap = wrapRef.current!;
-    const ctx = canvas.getContext("2d")!;
-
-    const resize = () => {
-      const rect = wrap.getBoundingClientRect();
-      const size = Math.max(220, Math.floor(Math.min(rect.width, rect.height)) - 8);
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      canvas.width = size * dpr;
-      canvas.height = size * dpr;
-      canvas.style.width = `${size}px`;
-      canvas.style.height = `${size}px`;
-      const pad = Math.round(size * PAD_RATIO);
-      layoutRef.current = { size, pad, cell: (size - pad * 2) / COLS };
-    };
-    resize();
-    const ro = new ResizeObserver(resize);
-    ro.observe(wrap);
-
-    let raf = 0;
-    let last = performance.now();
-
-    const frame = (now: number) => {
-      const dt = Math.min(40, now - last);
-      last = now;
-      const vis = ensureVis(now);
-
-      shakeRef.current *= Math.exp(-dt / 110);
-      flashRef.current = Math.max(0, flashRef.current - dt * 0.0022);
-
-      if (statusRef.current === "playing") {
-        if (!animRef.current && queueRef.current.length) {
-          startStep(queueRef.current.shift()!, now);
-        }
-        if (animRef.current) {
-          const anim = animRef.current;
-          anim.t += dt;
-          // позиции падающих фигур
-          if (anim.step.t === "fall" && anim.drops && anim.posMap) {
-            anim.posMap.clear();
-            anim.drops.forEach((d) => {
-              const p = clamp(anim.t / d.dur, 0, 1);
-              anim.posMap!.set(d.id, { x: d.c, y: lerp(d.fromR, d.toR, easeInQuad(p)) });
-            });
-          }
-          if (anim.step.t === "shuffle" && !anim.midDone && anim.t >= 170) {
-            anim.midDone = true;
-            syncGrid();
-            const nowP = performance.now();
-            vis.grid.forEach((row) =>
-              row.forEach((vp) => {
-                if (vp) {
-                  vp.birth = nowP;
-                }
-              })
-            );
-          }
-          if (anim.t >= anim.dur) {
-            commitStep(anim, now);
-            animRef.current = null;
-          }
-        } else {
-          if (endPendingRef.current) {
-            if (now >= endAtRef.current) {
-              endPendingRef.current = false;
-              finishRun();
-            }
-          } else if (!engine.hasMoves()) {
-            setToast({ text: "Нет ходов — перемешиваем!", key: Date.now() });
-            sfx.shuffle();
-            queueRef.current.push(engine.shuffleBoard());
-          }
-        }
+  const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>): void => {
+    sfx.unlock();
+    if (paused || result || st.current.finished) return;
+    const cell = pointerCell(e);
+    if (!cell) return;
+    const s = st.current;
+    if (s.anim || s.queue.length) return;
+    if (s.selected && (s.selected.r !== cell.r || s.selected.c !== cell.c)) {
+      const dist = Math.abs(s.selected.r - cell.r) + Math.abs(s.selected.c - cell.c);
+      if (dist === 1) {
+        trySwap(s.selected, cell);
+        return;
       }
+    }
+    s.drag = { cell, x: e.clientX, y: e.clientY };
+    s.selected = cell;
+    sfx.select();
+  };
 
-      // частицы
-      particlesRef.current = particlesRef.current.filter((p) => now - p.born < p.life);
-      particlesRef.current.forEach((p) => {
-        p.x += p.vx * dt;
-        p.y += p.vy * dt;
-        p.vy += p.grav * dt * 60;
-        p.rot += p.vr * dt;
-      });
-      floatsRef.current = floatsRef.current.filter((f) => now - f.born < f.life);
+  const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>): void => {
+    const cell = pointerCell(e);
+    st.current.hover = cell;
+    const s = st.current;
+    if (!s.drag) return;
+    const dx = e.clientX - s.drag.x;
+    const dy = e.clientY - s.drag.y;
+    const thr = Math.max(14, s.cell * 0.28);
+    if (Math.abs(dx) < thr && Math.abs(dy) < thr) return;
+    const from = s.drag.cell;
+    const dir =
+      Math.abs(dx) > Math.abs(dy)
+        ? { r: from.r, c: from.c + (dx > 0 ? 1 : -1) }
+        : { r: from.r + (dy > 0 ? 1 : -1), c: from.c };
+    s.drag = null;
+    if (dir.r >= 0 && dir.c >= 0 && dir.r < ROWS && dir.c < COLS) trySwap(from, dir);
+  };
 
-      draw(ctx, now);
-      raf = requestAnimationFrame(frame);
-    };
-    raf = requestAnimationFrame(frame);
+  const onPointerUp = (): void => {
+    st.current.drag = null;
+  };
 
-    const onKey = (e: KeyboardEvent) => {
-      const k = e.key;
-      if (k === "Escape" || k === "p" || k === "P" || k === "з" || k === "З") {
-        if (statusRef.current === "playing") setStatusBoth("paused");
-        else if (statusRef.current === "paused") setStatusBoth("playing");
+  // ── клавиатура ─────────────────────────────────────────
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (!result) setPaused((p) => !p);
+        return;
+      }
+      if (result || paused) return;
+      const s = st.current;
+      if (e.key === "m" || e.key === "M" || e.key === "ь" || e.key === "Ь") {
+        onToggleMute();
         return;
       }
       const dirs: Record<string, [number, number]> = {
@@ -529,530 +584,647 @@ export default function MatchGame({ meta, outcome, onEnd, onRestart, onExit }: P
         ArrowLeft: [0, -1],
         ArrowRight: [0, 1],
       };
-      if (dirs[k]) {
+      const d = dirs[e.key];
+      if (d) {
         e.preventDefault();
-        kbRef.current = true;
-        const [dr, dc] = dirs[k];
-        const sel = selectedRef.current;
-        if (sel && statusRef.current === "playing") {
-          const t = { r: sel.r + dr, c: sel.c + dc };
-          if (t.r >= 0 && t.r < ROWS && t.c >= 0 && t.c < COLS) {
-            attemptSwap(sel, t);
-            return;
-          }
-        }
-        cursorRef.current = {
-          r: clamp(cursorRef.current.r + dr, 0, ROWS - 1),
-          c: clamp(cursorRef.current.c + dc, 0, COLS - 1),
-        };
+        const cur = s.selected ?? { r: Math.floor(ROWS / 2), c: Math.floor(COLS / 2) };
+        s.selected = { r: clamp(cur.r + d[0], 0, ROWS - 1), c: clamp(cur.c + d[1], 0, COLS - 1) };
+        sfx.select();
         return;
       }
-      if (k === " " || k === "Enter") {
-        if (!kbRef.current) return;
+      if ((e.key === " " || e.key === "Enter") && s.selected) {
         e.preventDefault();
-        const cur = cursorRef.current;
-        const sel = selectedRef.current;
-        if (sel && (Math.abs(sel.r - cur.r) + Math.abs(sel.c - cur.c) === 1)) {
-          attemptSwap(sel, cur);
-        } else {
-          selectedRef.current = sel && sel.r === cur.r && sel.c === cur.c ? null : { ...cur };
-          sfx.select();
+        const dirs2: [number, number][] = [
+          [0, 1],
+          [1, 0],
+          [0, -1],
+          [-1, 0],
+        ];
+        for (const [dr, dc] of dirs2) {
+          const r2 = s.selected.r + dr;
+          const c2 = s.selected.c + dc;
+          if (r2 >= 0 && c2 >= 0 && r2 < ROWS && c2 < COLS) {
+            trySwap(s.selected, { r: r2, c: c2 });
+            break;
+          }
         }
       }
     };
     window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paused, result]);
 
-    const onVis = () => {
-      if (document.hidden && statusRef.current === "playing") setStatusBoth("paused");
+  // ── главный цикл ───────────────────────────────────────
+  useEffect(() => {
+    const cv = canvasRef.current;
+    const wrap = boardWrapRef.current;
+    if (!cv || !wrap) return;
+    const ctx = cv.getContext("2d");
+    if (!ctx) return;
+
+    const resize = (): void => {
+      const rect = wrap.getBoundingClientRect();
+      const fit = Math.max(260, Math.floor(Math.min(rect.width, rect.height)));
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const s = st.current;
+      s.W = fit;
+      s.H = fit;
+      cv.width = Math.floor(fit * dpr);
+      cv.height = Math.floor(fit * dpr);
+      cv.style.width = `${fit}px`;
+      cv.style.height = `${fit}px`;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      s.cell = fit / COLS;
+      s.ox = 0;
+      s.oy = 0;
     };
-    document.addEventListener("visibilitychange", onVis);
+    resize();
+    const ro = new ResizeObserver(resize);
+    ro.observe(wrap);
 
+    let raf = 0;
+    const loop = (now: number): void => {
+      raf = requestAnimationFrame(loop);
+      const s = st.current;
+
+      if (!paused && !result) {
+        if (!s.anim && s.queue.length) {
+          const step = s.queue.shift()!;
+          if (step.t === "shuffle") s.prevGrid = s.engine.grid.map((row) => [...row]);
+          applyStep(step);
+        }
+        if (s.anim && now >= s.anim.t0 + s.anim.dur) {
+          if (s.anim.kind === "fall") sfx.land();
+          s.anim = null;
+          if (!s.queue.length && s.lastInputWasSwap) {
+            s.lastInputWasSwap = false;
+            evalSwapEvents();
+            if (!s.engine.hasMoves() && !s.finished) {
+              s.queue.push(s.engine.shuffleBoard());
+            } else if (s.score >= run.target && !s.finished) {
+              endRun(true);
+            } else if (s.movesLeft <= 0 && !s.finished) {
+              endRun(false);
+            }
+          }
+        }
+      }
+
+      // симуляция частиц
+      const dtParts = paused || result ? 0 : 1;
+      s.particles = s.particles.filter((p) => (p.life += 16 * dtParts) < p.maxLife);
+      s.particles.forEach((p) => {
+        p.x += p.vx * dtParts;
+        p.y += p.vy * dtParts;
+        p.vy += p.grav * 16 * dtParts;
+        p.vx *= 0.985;
+        p.rot += p.vr * dtParts;
+      });
+      s.floats = s.floats.filter((f) => now - f.t0 < f.life);
+      s.bolts = s.bolts.filter((b) => now < b.t0 + b.dur);
+      s.rings = s.rings.filter((r) => now < r.t0 + r.dur);
+      s.flashes = s.flashes.filter((f) => now < f.t0 + f.dur);
+      s.shake = Math.max(0, s.shake - 0.9);
+
+      render(now);
+    };
+
+    const render = (now: number): void => {
+      const s = st.current;
+      ctx.clearRect(0, 0, s.W, s.H);
+      ctx.save();
+      if (s.shake > 0.2) {
+        ctx.translate((Math.random() - 0.5) * s.shake, (Math.random() - 0.5) * s.shake);
+      }
+
+      // фон поля
+      const bgGrad = ctx.createLinearGradient(0, 0, 0, s.H);
+      bgGrad.addColorStop(0, "#0c1230");
+      bgGrad.addColorStop(1, "#0a0e26");
+      ctx.fillStyle = bgGrad;
+      roundedRectPath(ctx, -6, -6, s.W + 12, s.H + 12, 18);
+      ctx.fill();
+      for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+          ctx.fillStyle = (r + c) % 2 === 0 ? "#151d44" : "#121939";
+          ctx.fillRect(c * s.cell + 1, r * s.cell + 1, s.cell - 2, s.cell - 2);
+        }
+      }
+
+      // собираем позиции фигур
+      const posMap = new Map<number, { x: number; y: number }>();
+      const dieMap = new Map<number, { p: Pop; k: number }>();
+      const scaleMap = new Map<number, number>();
+      let swapPos = new Map<number, { x: number; y: number }>();
+
+      if (s.anim?.kind === "swap") {
+        const anim = s.anim;
+        const t = clamp((now - anim.t0) / anim.dur, 0, 1);
+        const e = anim.back ? easeInQuad(t) : easeOutQuad(t);
+        const aP = cellCenter(anim.a.r, anim.a.c);
+        const bP = cellCenter(anim.b.r, anim.b.c);
+        swapPos = new Map();
+        swapPos.set(anim.vpA.id, { x: lerp(aP.x, bP.x, e), y: lerp(aP.y, bP.y, e) });
+        swapPos.set(anim.vpB.id, { x: lerp(bP.x, aP.x, e), y: lerp(bP.y, aP.y, e) });
+      } else if (s.anim?.kind === "fall") {
+        const anim = s.anim;
+        const t = clamp((now - anim.t0) / anim.dur, 0, 1);
+        const e = easeInQuad(t);
+        const dropAt = new Map(anim.drops.map((d) => [d.id, d]));
+        s.engine.grid.forEach((row, r) =>
+          row.forEach((p, c) => {
+            if (!p) return;
+            const d = dropAt.get(p.id);
+            if (d) {
+              posMap.set(p.id, {
+                x: c * s.cell + s.cell / 2,
+                y: lerp((d.fromR + 0.5) * s.cell, (d.toR + 0.5) * s.cell, e),
+              });
+            } else {
+              posMap.set(p.id, { x: c * s.cell + s.cell / 2, y: r * s.cell + s.cell / 2 });
+            }
+          })
+        );
+      } else if (s.anim?.kind === "die") {
+        const anim = s.anim;
+        const t = clamp((now - anim.t0) / anim.dur, 0, 1);
+        const e = easeOutBack(t);
+        s.engine.grid.forEach((row, r) =>
+          row.forEach((p, c) => {
+            if (!p) return;
+            const spawn = anim.spawns.find((sp) => sp.r === r && sp.c === c);
+            if (spawn) scaleMap.set(p.id, clamp(1.45 - 0.45 * e, 0.5, 1.45));
+            posMap.set(p.id, { x: c * s.cell + s.cell / 2, y: r * s.cell + s.cell / 2 });
+          })
+        );
+        anim.pops.forEach((p) => {
+          if (anim.spawns.some((sp) => sp.r === p.r && sp.c === p.c)) return;
+          dieMap.set(p.r * COLS + p.c, { p, k: easeOutQuad(t) });
+        });
+      } else if (s.anim?.kind === "shuffle") {
+        const anim = s.anim;
+        const t = clamp((now - anim.t0) / anim.dur, 0, 1);
+        const e = easeOutQuad(t);
+        s.engine.grid.forEach((row, r) =>
+          row.forEach((p, c) => {
+            if (!p) return;
+            const from = anim.from.get(p.id);
+            const fx = from ? from.c * s.cell + s.cell / 2 : c * s.cell + s.cell / 2;
+            const fy = from ? from.r * s.cell + s.cell / 2 : r * s.cell + s.cell / 2;
+            posMap.set(p.id, {
+              x: lerp(fx, c * s.cell + s.cell / 2, e),
+              y: lerp(fy, r * s.cell + s.cell / 2, e),
+            });
+          })
+        );
+      } else {
+        s.engine.grid.forEach((row, r) =>
+          row.forEach((p, c) => {
+            if (p) posMap.set(p.id, { x: c * s.cell + s.cell / 2, y: r * s.cell + s.cell / 2 });
+          })
+        );
+      }
+
+      // умирающие фигуры
+      dieMap.forEach(({ p, k }) => {
+        const cx = p.c * s.cell + s.cell / 2;
+        const cy = p.r * s.cell + s.cell / 2;
+        ctx.save();
+        ctx.globalAlpha = 1 - k;
+        ctx.translate(cx, cy);
+        ctx.scale(1 - k * 0.55, 1 - k * 0.55);
+        ctx.rotate(k * 0.35);
+        drawGem(ctx, 0, 0, s.cell, p.color, p.kind, now, p.r * COLS + p.c);
+        ctx.restore();
+      });
+
+      // живые фигуры
+      s.engine.grid.forEach((row, r) =>
+        row.forEach((p, c) => {
+          if (!p) return;
+          if (s.anim?.kind === "swap" && swapPos.has(p.id)) return;
+          const pos = posMap.get(p.id) ?? { x: c * s.cell + s.cell / 2, y: r * s.cell + s.cell / 2 };
+          const sc = scaleMap.get(p.id);
+          if (sc !== undefined && sc !== 1) {
+            ctx.save();
+            ctx.translate(pos.x, pos.y);
+            ctx.scale(sc, sc);
+            drawGem(ctx, 0, 0, s.cell, p.color, p.kind, now, r * COLS + c);
+            ctx.restore();
+          } else {
+            drawGem(ctx, pos.x, pos.y, s.cell, p.color, p.kind, now, r * COLS + c);
+          }
+        })
+      );
+      swapPos.forEach((pos, id) => {
+        const piece = findPieceById(id);
+        if (piece) drawGem(ctx, pos.x, pos.y, s.cell, piece.color, piece.kind, now, id);
+      });
+
+      // ховер и выделение
+      if (!s.anim && !s.queue.length && !s.finished) {
+        if (s.hover && (!s.selected || s.hover.r !== s.selected.r || s.hover.c !== s.selected.c)) {
+          ctx.strokeStyle = "rgba(160,190,255,0.35)";
+          ctx.lineWidth = 2;
+          roundedRectPath(ctx, s.hover.c * s.cell + 3, s.hover.r * s.cell + 3, s.cell - 6, s.cell - 6, 10);
+          ctx.stroke();
+        }
+        if (s.selected) {
+          const pulse = 0.6 + 0.4 * Math.sin(now * 0.012);
+          ctx.save();
+          ctx.strokeStyle = "#ffe600";
+          ctx.globalAlpha = 0.5 + 0.5 * pulse;
+          ctx.lineWidth = 3;
+          roundedRectPath(ctx, s.selected.c * s.cell + 2, s.selected.r * s.cell + 2, s.cell - 4, s.cell - 4, 10);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // лучи молний
+      s.bolts.forEach((b) => {
+        const t = clamp((now - b.t0) / b.dur, 0, 1);
+        const e = easeOutQuad(Math.min(1, t * 1.6));
+        const alpha = t < 0.7 ? 1 : 1 - (t - 0.7) / 0.3;
+        const cx = b.c * s.cell + s.cell / 2;
+        const cy = b.r * s.cell + s.cell / 2;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        const len = (b.dir === "h" ? s.W : s.H) * e;
+        const thick = s.cell * 0.3 * (1 - t * 0.4);
+        const grad = b.dir === "h" ? ctx.createLinearGradient(cx - len / 2, 0, cx + len / 2, 0) : ctx.createLinearGradient(0, cy - len / 2, 0, cy + len / 2);
+        grad.addColorStop(0, "rgba(255,230,0,0)");
+        grad.addColorStop(0.5, "rgba(255,247,207,0.95)");
+        grad.addColorStop(1, "rgba(255,230,0,0)");
+        ctx.fillStyle = grad;
+        if (b.dir === "h") ctx.fillRect(cx - len / 2, cy - thick / 2, len, thick);
+        else ctx.fillRect(cx - thick / 2, cy - len / 2, thick, len);
+        ctx.globalAlpha = alpha * 0.5;
+        const thick2 = thick * 2.4;
+        if (b.dir === "h") ctx.fillRect(cx - len / 2, cy - thick2 / 2, len, thick2);
+        else ctx.fillRect(cx - thick2 / 2, cy - len / 2, thick2, len);
+        ctx.restore();
+      });
+
+      // кольца звёзд
+      s.rings.forEach((rg) => {
+        const t = clamp((now - rg.t0) / rg.dur, 0, 1);
+        const e = easeOutQuad(t);
+        ctx.save();
+        ctx.globalAlpha = (1 - t) * 0.9;
+        ctx.strokeStyle = rg.color;
+        ctx.lineWidth = rg.lw * (1 - t * 0.6);
+        ctx.beginPath();
+        ctx.arc(rg.x, rg.y, 6 + rg.maxR * e, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      });
+
+      // частицы
+      s.particles.forEach((p) => {
+        const k = p.life / p.maxLife;
+        ctx.save();
+        ctx.globalAlpha = 1 - k;
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(-p.size / 2, -p.size / 2, p.size, p.size);
+        ctx.restore();
+      });
+
+      // всплывающий текст
+      s.floats.forEach((f) => {
+        const t = (now - f.t0) / f.life;
+        const alpha = t < 0.15 ? t / 0.15 : t > 0.7 ? 1 - (t - 0.7) / 0.3 : 1;
+        const scale = t < 0.2 ? 0.6 + 0.4 * easeOutBack(t / 0.2) : 1;
+        ctx.save();
+        ctx.globalAlpha = clamp(alpha, 0, 1);
+        ctx.translate(f.x, f.y - t * 34);
+        ctx.scale(scale, scale);
+        ctx.font = `${f.size}px "Russo One", sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        if (f.outline) {
+          ctx.lineWidth = Math.max(3, f.size * 0.18);
+          ctx.strokeStyle = "rgba(6,8,20,0.9)";
+          ctx.strokeText(f.text, 0, 0);
+        }
+        ctx.fillStyle = f.color;
+        ctx.fillText(f.text, 0, 0);
+        ctx.restore();
+      });
+
+      ctx.restore(); // конец тряски
+
+      // вспышки
+      s.flashes.forEach((f) => {
+        const t = clamp((now - f.t0) / f.dur, 0, 1);
+        ctx.save();
+        ctx.globalAlpha = f.alpha * (1 - easeInQuad(t));
+        ctx.fillStyle = f.color;
+        ctx.fillRect(0, 0, s.W, s.H);
+        ctx.restore();
+      });
+    };
+
+    const findPieceById = (id: number): Piece | null => {
+      const g = st.current.engine.grid;
+      for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) if (g[r][c]?.id === id) return g[r][c];
+      return null;
+    };
+
+    raf = requestAnimationFrame(loop);
     return () => {
       cancelAnimationFrame(raf);
       ro.disconnect();
-      window.removeEventListener("keydown", onKey);
-      document.removeEventListener("visibilitychange", onVis);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [paused, result, run.target]);
 
-  // ── отрисовка ──────────────────────────────────────────
-  const draw = (ctx: CanvasRenderingContext2D, now: number) => {
-    const { size, pad, cell } = layoutRef.current;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, size, size);
-
-    const sh = shakeRef.current;
-    const ox = sh > 0.3 ? (Math.random() * 2 - 1) * sh : 0;
-    const oy = sh > 0.3 ? (Math.random() * 2 - 1) * sh : 0;
-    ctx.save();
-    ctx.translate(ox, oy);
-
-    // подложка доски
-    const backGrad = ctx.createLinearGradient(0, 0, 0, size);
-    backGrad.addColorStop(0, "#101a42");
-    backGrad.addColorStop(1, "#0b1230");
-    roundedRectPath(ctx, 1, 1, size - 2, size - 2, 20);
-    ctx.fillStyle = backGrad;
-    ctx.fill();
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = "#2e3c74";
-    ctx.stroke();
-
-    // клетки
-    for (let r = 0; r < ROWS; r++) {
-      for (let c = 0; c < COLS; c++) {
-        const x = pad + c * cell;
-        const y = pad + r * cell;
-        roundedRectPath(ctx, x + 2, y + 2, cell - 4, cell - 4, cell * 0.18);
-        ctx.fillStyle = (r + c) % 2 === 0 ? "rgba(255,255,255,0.045)" : "rgba(255,255,255,0.018)";
-        ctx.fill();
-        ctx.lineWidth = 1;
-        ctx.strokeStyle = "rgba(122,162,255,0.08)";
-        ctx.stroke();
-      }
-    }
-
-    // выделение выбранной клетки
-    const sel = selectedRef.current;
-    if (sel) {
-      const pulse = 0.6 + 0.4 * Math.sin(now * 0.008);
-      const x = pad + sel.c * cell;
-      const y = pad + sel.r * cell;
-      roundedRectPath(ctx, x + 2, y + 2, cell - 4, cell - 4, cell * 0.2);
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = `rgba(255,230,0,${0.55 + 0.4 * pulse})`;
-      ctx.shadowColor = "#ffe600";
-      ctx.shadowBlur = 10 * pulse;
-      ctx.stroke();
-      ctx.shadowBlur = 0;
-    }
-    // клавиатурный курсор
-    if (kbRef.current) {
-      const cur = cursorRef.current;
-      const x = pad + cur.c * cell + 4;
-      const y = pad + cur.r * cell + 4;
-      const L = cell * 0.26;
-      const s2 = cell - 8;
-      ctx.strokeStyle = "rgba(63,169,255,0.95)";
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.moveTo(x, y + L);
-      ctx.lineTo(x, y);
-      ctx.lineTo(x + L, y);
-      ctx.moveTo(x + s2 - L, y);
-      ctx.lineTo(x + s2, y);
-      ctx.lineTo(x + s2, y + L);
-      ctx.moveTo(x + s2, y + s2 - L);
-      ctx.lineTo(x + s2, y + s2);
-      ctx.lineTo(x + s2 - L, y + s2);
-      ctx.moveTo(x + L, y + s2);
-      ctx.lineTo(x, y + s2);
-      ctx.lineTo(x, y + s2 - L);
-      ctx.stroke();
-    }
-
-    const anim = animRef.current;
-    const vis = visRef.current!;
-
-    // фигуры
-    const drawVP = (vp: VP, px: number, py: number, scaleMul: number, alpha: number) => {
-      let scale = scaleMul;
-      const age = now - vp.birth;
-      if (age < 240) scale *= easeOutBack(clamp(age / 240, 0, 1));
-      let sy = 1;
-      const land = now - vp.landAt;
-      if (land >= 0 && land < 110) sy = 1 - 0.16 * Math.sin((land / 110) * Math.PI);
-      const bob =
-        !anim || (anim.step.t !== "swap" && anim.step.t !== "fall" && anim.step.t !== "shuffle")
-          ? Math.sin(now * 0.0022 + vp.seed) * cell * 0.03
-          : 0;
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.translate(px, py + bob);
-      ctx.scale(scale, scale * sy);
-      drawGem(ctx, 0, 0, cell, vp.color, vp.kind, now, vp.seed);
-      ctx.restore();
-    };
-
-    // позиции свапа
-    let swapPos = new Map<number, { x: number; y: number }>();
-    if (anim && anim.step.t === "swap" && anim.vpA && anim.vpB) {
-      const s = anim.step;
-      let e = easeInOutQuad(clamp(anim.t / (s.back ? anim.dur / 2 : anim.dur), 0, 1));
-      if (s.back && anim.t > anim.dur / 2) e = 1 - easeInOutQuad(clamp((anim.t - anim.dur / 2) / (anim.dur / 2), 0, 1));
-      const aP = cellPx(s.a.c, s.a.r);
-      const bP = cellPx(s.b.c, s.b.r);
-      swapPos.set(anim.vpA.id, { x: lerp(aP.x, bP.x, e), y: lerp(aP.y, bP.y, e) });
-      swapPos.set(anim.vpB.id, { x: lerp(bP.x, aP.x, e), y: lerp(bP.y, aP.y, e) });
-    }
-
-    // общий проход: сначала обычные, выбранная — сверху
-    let selVp: VP | null = null;
-    for (let r = 0; r < ROWS; r++) {
-      for (let c = 0; c < COLS; c++) {
-        const vp = vis.grid[r][c];
-        if (!vp) continue;
-        if (sel && vp === vis.grid[sel.r][sel.c]) {
-          selVp = vp;
-          continue;
-        }
-        let px: number;
-        let py: number;
-        const fallP = anim?.posMap?.get(vp.id);
-        const swapP = swapPos.get(vp.id);
-        if (fallP) {
-          px = pad + (fallP.x + 0.5) * cell;
-          py = pad + (fallP.y + 0.5) * cell;
-        } else if (swapP) {
-          px = swapP.x;
-          py = swapP.y;
-        } else {
-          px = pad + (vp.x + 0.5) * cell;
-          py = pad + (vp.y + 0.5) * cell;
-        }
-        let scaleMul = 1;
-        let alpha = 1;
-        if (anim && anim.step.t === "shuffle") {
-          const p = anim.t < 170 ? anim.t / 170 : 1 - (anim.t - 170) / (anim.dur - 170);
-          scaleMul = 1 - 0.4 * clamp(p, 0, 1);
-          alpha = 1 - clamp(p, 0, 1);
-        }
-        const dieDelay = anim?.dieMap?.get(vp.id);
-        if (dieDelay !== undefined) {
-          const p = (anim!.t - dieDelay) / 230;
-          if (p >= 1) continue;
-          if (p > 0) {
-            scaleMul *= 1 + 0.4 * easeOutQuad(p);
-            alpha = 1 - p;
-          }
-        }
-        drawVP(vp, px, py, scaleMul, alpha);
-      }
-    }
-    if (selVp) {
-      const px = pad + (selVp.x + 0.5) * cell;
-      const py = pad + (selVp.y + 0.5) * cell;
-      drawVP(selVp, px, py, 1.1, 1);
-    }
-
-    // лучи молний
-    if (anim && anim.step.t === "destroy" && anim.beamFx) {
-      anim.beamFx.forEach((b) => {
-        const t = anim.t - b.delay;
-        if (t < 0) return;
-        const grow = easeOutQuad(clamp(t / 90, 0, 1));
-        const fade = t > 230 ? 1 - clamp((t - 230) / 130, 0, 1) : 1;
-        if (fade <= 0) return;
-        const { x: cx, y: cy } = cellPx(b.c, b.r);
-        const half = (b.dir === "h" ? size - pad * 2 : size - pad * 2) / 2;
-        const len = half * grow;
-        ctx.save();
-        ctx.globalAlpha = fade;
-        ctx.lineCap = "round";
-        const drawLine = (w: number, color: string) => {
-          ctx.lineWidth = w;
-          ctx.strokeStyle = color;
-          ctx.beginPath();
-          if (b.dir === "h") {
-            ctx.moveTo(cx - len, cy);
-            ctx.lineTo(cx + len, cy);
-          } else {
-            ctx.moveTo(cx, cy - len);
-            ctx.lineTo(cx, cy + len);
-          }
-          ctx.stroke();
-        };
-        drawLine(cell * 0.85, "rgba(255,230,0,0.16)");
-        drawLine(cell * 0.42, "rgba(255,243,160,0.5)");
-        drawLine(cell * 0.16, "rgba(255,255,255,0.95)");
-        ctx.restore();
-      });
-    }
-
-    // лучи звезды
-    if (anim && anim.step.t === "destroy" && anim.starFx) {
-      anim.starFx.forEach((sb) => {
-        const t = anim.t - sb.delay;
-        if (t < 0) return;
-        const from = cellPx(sb.from.c, sb.from.r);
-        const fade = 1 - clamp(t / 360, 0, 1);
-        ctx.save();
-        ctx.globalAlpha = fade;
-        ctx.strokeStyle = "rgba(255,214,77,0.75)";
-        ctx.lineWidth = 2.5;
-        ctx.shadowColor = "#ffd64d";
-        ctx.shadowBlur = 12;
-        sb.to.forEach((tg) => {
-          const to = cellPx(tg.c, tg.r);
-          ctx.beginPath();
-          ctx.moveTo(from.x, from.y);
-          ctx.lineTo(to.x, to.y);
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.arc(to.x, to.y, cell * 0.28 * easeOutQuad(clamp(t / 200, 0, 1)), 0, Math.PI * 2);
-          ctx.stroke();
-        });
-        // ударная волна от звезды
-        ctx.beginPath();
-        ctx.arc(from.x, from.y, cell * (0.4 + 1.6 * easeOutQuad(clamp(t / 300, 0, 1))), 0, Math.PI * 2);
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = "rgba(255,255,255,0.8)";
-        ctx.stroke();
-        ctx.restore();
-      });
-    }
-
-    // частицы
-    particlesRef.current.forEach((p) => {
-      const a = 1 - (now - p.born) / p.life;
-      if (a <= 0) return;
-      ctx.save();
-      ctx.globalAlpha = a;
-      ctx.translate(p.x, p.y);
-      ctx.rotate(p.rot);
-      ctx.fillStyle = p.color;
-      ctx.fillRect(-p.size / 2, -p.size / 2, p.size, p.size);
-      ctx.restore();
-    });
-
-    // всплывающие тексты
-    floatsRef.current.forEach((f) => {
-      const p = (now - f.born) / f.life;
-      const a = p < 0.15 ? p / 0.15 : 1 - (p - 0.15) / 0.85;
-      ctx.save();
-      ctx.globalAlpha = clamp(a, 0, 1);
-      ctx.font = `${f.size}px "Russo One", sans-serif`;
-      ctx.textAlign = "center";
-      ctx.lineWidth = 4;
-      ctx.strokeStyle = "rgba(6,10,28,0.85)";
-      const y = f.y - p * 34;
-      ctx.strokeText(f.text, f.x, y);
-      ctx.fillStyle = f.color;
-      ctx.fillText(f.text, f.x, y);
-      ctx.restore();
-    });
-
-    ctx.restore();
-
-    // вспышка полного стирания
-    if (flashRef.current > 0) {
-      ctx.fillStyle = `rgba(255,246,201,${flashRef.current})`;
-      ctx.fillRect(0, 0, size, size);
-    }
-  };
-
-  // ── pointer-ввод на канвасе ────────────────────────────
-  const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    sfx.unlock();
-    if (statusRef.current !== "playing") return;
-    const hit = cellFromEvent(e);
-    kbRef.current = false;
-    if (!hit) {
-      selectedRef.current = null;
-      return;
-    }
-    if (animRef.current || queueRef.current.length) return;
-    const sel = selectedRef.current;
-    if (sel && (Math.abs(sel.r - hit.cell.r) + Math.abs(sel.c - hit.cell.c) === 1)) {
-      attemptSwap(sel, hit.cell);
-      dragRef.current = null;
-      return;
-    }
-    selectedRef.current = hit.cell;
-    sfx.select();
-    dragRef.current = { cell: hit.cell, x: hit.px, y: hit.py, done: false };
-  };
-
-  const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const d = dragRef.current;
-    if (!d || d.done) return;
-    const hit = cellFromEvent(e);
-    if (!hit) return;
-    const dx = hit.px - d.x;
-    const dy = hit.py - d.y;
-    const th = layoutRef.current.cell * 0.32;
-    if (Math.abs(dx) < th && Math.abs(dy) < th) return;
-    const t: Cell =
-      Math.abs(dx) > Math.abs(dy)
-        ? { r: d.cell.r, c: d.cell.c + Math.sign(dx) }
-        : { r: d.cell.r + Math.sign(dy), c: d.cell.c };
-    if (t.r < 0 || t.r >= ROWS || t.c < 0 || t.c >= COLS) {
-      d.done = true;
-      return;
-    }
-    d.done = true;
-    attemptSwap(d.cell, t);
-  };
-
-  const onPointerUp = () => {
-    dragRef.current = null;
-  };
-
-  // уровень звука
-  const levelUpFx = () => {
-    if (outcome && outcome.levelsGained > 0) sfx.levelup();
-  };
-  useEffect(levelUpFx, [outcome]);
-
-  const toggleMute = () => {
-    const m = !sfx.isMuted();
-    sfx.setMuted(m);
-    setMuted(m);
-  };
-
-  // ── разметка ───────────────────────────────────────────
-  const xpPct = clamp((meta.xp / xpNeed(meta.level)) * 100, 0, 100);
-  const targetPct = clamp((score / run.target) * 100, 0, 100);
+  const targetPct = clamp((scoreUi / run.target) * 100, 0, 100);
+  const nextIntervalIn = SCORE_INTERVAL - (scoreUi % SCORE_INTERVAL);
 
   return (
-    <div className="relative z-10 h-full flex flex-col gap-2 p-2 sm:p-3 max-w-[1060px] mx-auto w-full">
-      {/* HUD */}
-      <header className="grid grid-cols-[1fr_auto_1fr] items-stretch gap-2">
-        <div className="panel-frame cut-sm">
-          <div className="panel-in cut-sm px-3 py-1.5 sm:px-4 sm:py-2 flex flex-col justify-center gap-1">
-            <div className="flex items-baseline justify-between gap-3">
-              <span className="font-disp text-[10px] tracking-[0.18em] text-cy">СЧЁТ</span>
-              <span className="font-disp text-[10px] text-dim tabnum">ЗАХОД №{run.runNo}</span>
+    <div className="h-[100dvh] flex flex-col relative z-10 select-none">
+      {/* ── верхняя панель ── */}
+      <div className="flex items-center justify-between gap-3 px-3 sm:px-5 h-14 sm:h-16 shrink-0">
+        <button
+          onClick={() => {
+            sfx.click();
+            onExit();
+          }}
+          className="btn-ghost cut-sm px-3 py-2 text-[11px] sm:text-xs"
+        >
+          В МЕНЮ
+        </button>
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <span className="hidden md:block font-disp text-[11px] text-dim tracking-widest">
+            ЗАХОД №{run.num}
+          </span>
+          <div className="text-center leading-none">
+            <div className="font-disp text-[10px] text-cy tracking-widest">ОЧКИ</div>
+            <div className="font-disp text-xl sm:text-2xl tabnum text-snow">{scoreUi.toLocaleString("ru-RU")}</div>
+          </div>
+          <div className="w-24 sm:w-36">
+            <div className="flex justify-between font-body text-[10px] text-dim mb-1">
+              <span>цель</span>
+              <span className="tabnum">{run.target.toLocaleString("ru-RU")}</span>
             </div>
-            <div className="font-disp text-xl sm:text-2xl leading-none tabnum text-snow">{score}</div>
-            <div className="h-1.5 bg-ink cut-sm overflow-hidden">
+            <div className="h-2.5 cut-sm bg-panel border border-line overflow-hidden">
               <div
                 className="h-full transition-[width] duration-300"
-                style={{ width: `${targetPct}%`, background: "linear-gradient(90deg,#3ce06c,#ffe600)" }}
+                style={{
+                  width: `${targetPct}%`,
+                  background: "linear-gradient(90deg, #3fa9ff, #3ce06c)",
+                }}
               />
             </div>
-            <div className="text-[10px] text-dim tabnum">
-              цель <span className="text-grn font-bold">{run.target}</span>
-            </div>
           </div>
-        </div>
-
-        <div className="panel-frame cut-sm">
-          <div className="panel-in cut-sm px-4 py-1.5 sm:px-6 sm:py-2 flex flex-col items-center justify-center">
-            <span className="font-disp text-[10px] tracking-[0.18em] text-volt flex items-center gap-1">
+          <div className="text-center leading-none">
+            <div className="font-disp text-[10px] text-volt tracking-widest flex items-center justify-center gap-1">
               <svg viewBox="0 0 24 24" className="w-3 h-3 fill-volt">
                 <polygon points="13 2 3 14 12 14 11 22 21 10 12 10" />
               </svg>
               ХОДЫ
-            </span>
+            </div>
             <div
-              className={`font-disp text-3xl sm:text-4xl leading-none tabnum ${
-                movesLeft <= 5 ? "text-red2 low-pulse" : "text-volt"
+              className={`font-disp text-2xl sm:text-3xl tabnum ${
+                movesUi <= 5 ? "text-red2 low-pulse" : "text-snow"
               }`}
             >
-              {movesLeft}
+              {movesUi}
+            </div>
+          </div>
+          <div className="text-center leading-none" title="Монеты за этот заход">
+            <div className="font-disp text-[10px] text-amb tracking-widest">МОНЕТЫ</div>
+            <div className="font-disp text-xl sm:text-2xl tabnum text-amb flex items-center gap-1 justify-center">
+              <svg viewBox="0 0 24 24" className="w-4 h-4">
+                <circle cx="12" cy="12" r="10" fill="#c77f0a" />
+                <circle cx="12" cy="12" r="8.4" fill="#ffb424" />
+                <polygon points="13 5 8 12 11.2 12 10.4 17.8 15.4 10.8 12.2 10.8" fill="#fff0b8" />
+              </svg>
+              {coinsUi}
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            aria-label="Настройки"
+            onClick={() => {
+              sfx.click();
+              setPaused(true);
+              onOpenSettings();
+            }}
+            className="btn-ghost cut-sm p-2 text-dim hover:text-snow"
+          >
+            <svg viewBox="0 0 24 24" className="w-4 h-4 fill-current">
+              <path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Zm9 3.5a9 9 0 0 0-.16-1.66l2.03-1.58-2-3.46-2.4.96a9 9 0 0 0-2.87-1.66L15.2 2h-4l-.4 2.6a9 9 0 0 0-2.87 1.66l-2.4-.96-2 3.46 2.03 1.58A9.2 9.2 0 0 0 5.4 12c0 .56.06 1.12.16 1.66l-2.03 1.58 2 3.46 2.4-.96a9 9 0 0 0 2.87 1.66l.4 2.6h4l.4-2.6a9 9 0 0 0 2.87-1.66l2.4.96 2-3.46-2.03-1.58c.1-.54.16-1.1.16-1.66Z" transform="scale(0.92) translate(1,1)" />
+            </svg>
+          </button>
+          <button onClick={() => { sfx.click(); onToggleMute(); }} className="btn-ghost cut-sm p-2" aria-label="Звук">
+            {muted ? (
+              <svg viewBox="0 0 24 24" className="w-4 h-4 fill-red2">
+                <path d="M3 9v6h4l5 5V4L7 9H3zm18.5 3-2.3-2.3-1.4 1.4 2.3 2.3-2.3 2.3 1.4 1.4 2.3-2.3 2.3 2.3 1.4-1.4-2.3-2.3 2.3-2.3-1.4-1.4-2.3 2.3z" />
+              </svg>
+            ) : (
+              <svg viewBox="0 0 24 24" className="w-4 h-4 fill-volt">
+                <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z" />
+              </svg>
+            )}
+          </button>
+          <button
+            onClick={() => {
+              sfx.click();
+              setPaused((p) => !p);
+            }}
+            className="btn-ghost cut-sm p-2"
+            aria-label="Пауза"
+          >
+            <svg viewBox="0 0 24 24" className="w-4 h-4 fill-snow">
+              <rect x="6" y="4" width="4" height="16" />
+              <rect x="14" y="4" width="4" height="16" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      {/* ── основная область ── */}
+      <div className="flex-1 min-h-0 flex gap-3 px-3 sm:px-5 pb-3">
+        {/* левая панель: задание и бонусы */}
+        <aside className="hidden lg:flex flex-col gap-3 w-56 shrink-0">
+          <div className="panel-frame cut">
+            <div className="panel-in cut px-3 py-3">
+              <div className="font-disp text-[11px] tracking-widest text-grn mb-2">ЗАДАНИЕ</div>
+              <div className="flex items-center gap-2.5">
+                <QuestGem color={questUi.color} />
+                <div className="flex-1 min-w-0">
+                  <div className="font-body text-xs text-snow leading-tight">
+                    Разбей <b className="tabnum">{questUi.goal}</b> фигур этого цвета
+                  </div>
+                  <div className="mt-1.5 h-2 cut-sm bg-panel border border-line overflow-hidden">
+                    <div
+                      className="h-full transition-[width] duration-300"
+                      style={{
+                        width: `${clamp((questUi.progress / questUi.goal) * 100, 0, 100)}%`,
+                        background: GEM_COLORS[questUi.color]?.base ?? "#3fa9ff",
+                      }}
+                    />
+                  </div>
+                  <div className="flex justify-between mt-1 text-[10px] text-dim">
+                    <span className="tabnum">
+                      {questUi.progress}/{questUi.goal}
+                    </span>
+                    <span className="text-amb tabnum">+{Math.round(questReward(questUi.tier) * st.current.mult)} монет</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="panel-frame cut">
+            <div className="panel-in cut px-3 py-3">
+              <div className="font-disp text-[11px] tracking-widest text-amb mb-2">МОНЕТНЫЙ КОНВЕЙЕР</div>
+              <div className="font-body text-[11px] text-dim leading-snug">
+                Каждые <b className="text-amb tabnum">{SCORE_INTERVAL}</b> очков — монеты
+              </div>
+              <div className="mt-1.5 h-2 cut-sm bg-panel border border-line overflow-hidden">
+                <div
+                  className="h-full transition-[width] duration-300"
+                  style={{
+                    width: `${clamp(((SCORE_INTERVAL - nextIntervalIn) / SCORE_INTERVAL) * 100, 0, 100)}%`,
+                    background: "linear-gradient(90deg, #ffb424, #ffe600)",
+                  }}
+                />
+              </div>
+              <div className="mt-2.5 grid grid-cols-1 gap-1.5 text-[11px] font-body">
+                <div className="flex items-center gap-2 text-dim">
+                  <BoltGlyph /> молния — <b className="text-amb tabnum">+{Math.round(BOLT_COINS * st.current.mult)}</b>
+                </div>
+                <div className="flex items-center gap-2 text-dim">
+                  <BoltGlyph double /> двойная — <b className="text-amb tabnum">+{Math.round(CROSS_COINS * st.current.mult)}</b>
+                </div>
+                <div className="flex items-center gap-2 text-dim">
+                  <StarGlyph /> звезда — <b className="text-amb tabnum">+{Math.round(STAR_COINS * st.current.mult)}</b>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="panel-frame cut">
+            <div className="panel-in cut px-3 py-3">
+              <div className="font-disp text-[11px] tracking-widest text-mag mb-2">ЭКЗОТИКА</div>
+              <div className="font-body text-[11px] text-dim leading-snug">
+                Цепные молнии, звезда под напряжением, мега-ряды и другие безумства приносят монеты и попадают в журнал настроек.
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        {/* доска */}
+        <div className="flex-1 min-w-0 flex items-center justify-center">
+          <div
+            ref={boardWrapRef}
+            className="relative h-full w-full max-w-full flex items-center justify-center"
+            style={{ maxWidth: "min(100%, calc(100dvh - 130px))" }}
+          >
+            <div className="panel-frame cut" style={{ lineHeight: 0 }}>
+              <canvas
+                ref={canvasRef}
+                className="cut block touch-none cursor-pointer"
+                onPointerDown={onPointerDown}
+                onPointerMove={onPointerMove}
+                onPointerUp={onPointerUp}
+                onPointerLeave={onPointerUp}
+                onContextMenu={(e) => e.preventDefault()}
+              />
             </div>
           </div>
         </div>
 
+        {/* правая панель: арсенал */}
+        <aside className="hidden lg:flex flex-col gap-3 w-56 shrink-0">
+          <div className="panel-frame cut flex-1 min-h-0">
+            <div className="panel-in cut px-3 py-3 h-full overflow-auto">
+              <div className="font-disp text-[11px] tracking-widest text-cy mb-2">АРСЕНАЛ</div>
+              <ul className="space-y-2.5 text-[11px] font-body text-dim leading-snug">
+                <ArsenalRow kind="lineH" label="4 в ряд — молния бьёт весь ряд" />
+                <ArsenalRow kind="lineV" label="4 в столбец — бьёт колонку" />
+                <ArsenalRow kind="cross" label="T/L-форма — двойная молния" />
+                <ArsenalRow kind="star" label="5 в ряд — звезда: свап с фигурой стирает её цвет" />
+              </ul>
+              <div className="mt-3 pt-2 border-t border-line text-[10px] text-dim font-body space-y-1">
+                <p>Молнии активируются в комбо и по цепочке. Свап двух молний — ручной подрыв.</p>
+                <p className="text-mag">Две звезды стирают всё поле.</p>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      {/* мобильный блок задания */}
+      <div className="lg:hidden px-3 pb-3 shrink-0">
         <div className="panel-frame cut-sm">
-          <div className="panel-in cut-sm px-3 py-1.5 sm:px-4 sm:py-2 flex items-center gap-3">
-            <div className="flex-1 min-w-0">
-              <div className="flex items-baseline justify-between">
-                <span className="font-disp text-[10px] tracking-[0.18em] text-mag">УРОВЕНЬ</span>
-                <span className="font-disp text-lg leading-none text-snow tabnum">{run.level}</span>
-              </div>
-              <div className="mt-1 h-1.5 bg-ink cut-sm overflow-hidden">
-                <div className="h-full" style={{ width: `${xpPct}%`, background: "linear-gradient(90deg,#ff5ed2,#3fa9ff)" }} />
-              </div>
-              <div className="mt-0.5 text-[10px] text-dim tabnum">
-                до апа: {Math.max(0, xpNeed(meta.level) - meta.xp)} оп.
+          <div className="panel-in cut-sm px-3 py-2 flex items-center gap-3">
+            <QuestGem color={questUi.color} size={30} />
+            <div className="flex-1">
+              <div className="h-2 cut-sm bg-panel border border-line overflow-hidden">
+                <div
+                  className="h-full transition-[width] duration-300"
+                  style={{
+                    width: `${clamp((questUi.progress / questUi.goal) * 100, 0, 100)}%`,
+                    background: GEM_COLORS[questUi.color]?.base ?? "#3fa9ff",
+                  }}
+                />
               </div>
             </div>
-            <div className="flex flex-col gap-1.5">
-              <button
-                onClick={() => {
-                  sfx.click();
-                  setStatusBoth("paused");
-                }}
-                className="btn-ghost cut-sm w-9 h-8 grid place-items-center"
-                title="Пауза (P)"
-                aria-label="Пауза"
-              >
-                <svg viewBox="0 0 24 24" className="w-4 h-4 fill-snow">
-                  <rect x="6" y="4" width="4" height="16" />
-                  <rect x="14" y="4" width="4" height="16" />
-                </svg>
-              </button>
-              <button
-                onClick={toggleMute}
-                className="btn-ghost cut-sm w-9 h-8 grid place-items-center"
-                title="Звук"
-                aria-label="Звук"
-              >
-                <svg viewBox="0 0 24 24" className="w-4 h-4 fill-snow">
-                  {muted ? (
-                    <path d="M3 9v6h4l5 5V4L7 9H3zm18.5 3l2.5-2.5-1.4-1.4L20 10.6l-2.6-2.5-1.4 1.4 2.5 2.6-2.5 2.5 1.4 1.4 2.6-2.5 2.6 2.5 1.4-1.4L21.5 12z" />
-                  ) : (
-                    <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4zm-2.5-8.8v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z" />
-                  )}
-                </svg>
-              </button>
+            <span className="font-disp text-[11px] text-snow tabnum">
+              {questUi.progress}/{questUi.goal}
+            </span>
+            <span className="font-disp text-[11px] text-amb tabnum">+{Math.round(questReward(questUi.tier) * st.current.mult)}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* промо-тост */}
+      {promoToast && !result && (
+        <div className="absolute top-20 left-1/2 -translate-x-1/2 z-20 toast-in">
+          <div className="panel-frame cut-sm">
+            <div className="panel-in cut-sm px-4 py-2 font-disp text-sm text-volt tracking-wide whitespace-nowrap">
+              ПРОМО АКТИВЕН: +{run.bonusMoves} ХОДОВ
             </div>
           </div>
         </div>
-      </header>
+      )}
 
-      {/* игровое поле */}
-      <main className="relative flex-1 min-h-0 flex items-center justify-center">
-        <div ref={wrapRef} className="w-full h-full flex items-center justify-center">
-          <canvas
-            ref={canvasRef}
-            onPointerDown={onPointerDown}
-            onPointerMove={onPointerMove}
-            onPointerUp={onPointerUp}
-            onPointerLeave={onPointerUp}
-            className="touch-none select-none cursor-pointer"
-          />
-        </div>
-
-        {banner && (
-          <div key={banner.key} className="absolute inset-0 grid place-items-center pointer-events-none">
-            <div className={`combo-pop font-disp text-4xl sm:text-6xl ${banner.cls} drop-shadow-[0_0_18px_rgba(255,230,0,0.45)]`}>
-              {banner.text}
-            </div>
-          </div>
-        )}
-
-        {toast && (
-          <div key={toast.key} className="absolute bottom-4 left-1/2 -translate-x-1/2 toast-in pointer-events-none">
-            <div className="panel-frame cut-sm">
-              <div className="panel-in cut-sm px-4 py-2 font-disp text-sm text-cy tracking-wide">{toast.text}</div>
-            </div>
-          </div>
-        )}
-
-        {/* пауза */}
-        {status === "paused" && (
-          <div className="absolute inset-0 z-20 bg-[rgba(5,8,20,0.82)] grid place-items-center p-4">
-            <div className="panel-frame cut w-full max-w-sm rise-in">
-              <div className="panel-in cut px-6 py-7 flex flex-col gap-3">
-                <div className="font-disp text-3xl text-volt tracking-wide text-center">ПАУЗА</div>
-                <p className="text-center text-sm text-dim">
-                  Заход №{run.runNo} · цель {run.target} · ходов на заход: {run.moves}
-                </p>
+      {/* пауза */}
+      {paused && !result && (
+        <div className="absolute inset-0 z-20 bg-[rgba(5,8,20,0.82)] flex items-center justify-center p-4">
+          <div className="panel-frame cut w-[min(94vw,380px)] rise-in">
+            <div className="panel-in cut px-6 py-8 text-center">
+              <h2 className="font-disp text-3xl text-snow tracking-wide mb-6">ПАУЗА</h2>
+              <div className="grid gap-3">
                 <button
-                  className="btn-arcade cut-sm py-3 text-lg"
+                  className="btn-arcade cut px-4 py-3"
                   onClick={() => {
                     sfx.click();
-                    setStatusBoth("playing");
+                    setPaused(false);
                   }}
                 >
                   ПРОДОЛЖИТЬ
                 </button>
                 <button
-                  className="btn-cy cut-sm py-2.5"
+                  className="btn-cy cut px-4 py-3"
                   onClick={() => {
                     sfx.click();
-                    onRestart();
+                    setPaused(false);
+                    onOpenSettings();
                   }}
                 >
-                  ЗАХОД ЗАНОВО
+                  НАСТРОЙКИ
                 </button>
                 <button
-                  className="btn-ghost cut-sm py-2.5"
+                  className="btn-ghost cut px-4 py-3"
                   onClick={() => {
                     sfx.click();
                     onExit();
@@ -1060,115 +1232,157 @@ export default function MatchGame({ meta, outcome, onEnd, onRestart, onExit }: P
                 >
                   В МЕНЮ
                 </button>
-                <button className="btn-ghost cut-sm py-2.5" onClick={toggleMute}>
-                  ЗВУК: {muted ? "ВЫКЛ" : "ВКЛ"}
+              </div>
+              <p className="mt-5 text-[11px] text-dim font-body">ESC — пауза · M — звук</p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* итоги */}
+      {result && (
+        <div className="absolute inset-0 z-20 bg-[rgba(5,8,20,0.86)] flex items-center justify-center p-4">
+          <div className="panel-frame cut w-[min(94vw,460px)] rise-in">
+            <div className="panel-in cut px-6 py-7">
+              <div className="text-center mb-5">
+                <div className="font-disp text-[11px] tracking-widest text-dim mb-1">ЗАХОД №{run.num} ЗАВЕРШЁН</div>
+                <div className={`font-disp text-4xl tracking-wide ${result.won ? "text-volt" : "text-mag"}`}>
+                  {result.won ? "ЦЕЛЬ ВЗЯТА!" : "ХОДЫ КОНЧИЛИСЬ"}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5 mb-5">
+                <Stat label="ОЧКИ" value={result.score.toLocaleString("ru-RU")} />
+                <Stat label="ЦЕЛЬ" value={run.target.toLocaleString("ru-RU")} />
+                <Stat label="ЗАХОД" value={`№${run.num}`} />
+                <Stat label="БОНУС ПОБЕДЫ" value={result.won ? "начислен" : "—"} accent={result.won ? "text-grn" : "text-dim"} />
+                <Stat label="МОНЕТ ЗА ЗАХОД" value={`+${result.coins}`} accent="text-amb" wide />
+              </div>
+              {result.won && (
+                <p className="text-center text-[11px] text-grn font-body mb-4">
+                  Бонус за победу и сэкономленные ходы уже в копилке!
+                </p>
+              )}
+              <div className="grid gap-2.5">
+                <button
+                  className="btn-arcade cut px-4 py-3"
+                  onClick={() => {
+                    sfx.click();
+                    onFinish(result);
+                  }}
+                >
+                  ЗАБРАТЬ МОНЕТЫ
+                </button>
+                <button
+                  className="btn-ghost cut px-4 py-2.5 text-sm"
+                  onClick={() => {
+                    sfx.click();
+                    onFinish(result);
+                  }}
+                >
+                  В МЕНЮ
                 </button>
               </div>
             </div>
           </div>
-        )}
-
-        {/* итоги захода */}
-        {status === "ended" && outcome && (
-          <div className="absolute inset-0 z-20 bg-[rgba(5,8,20,0.85)] grid place-items-center p-4 overflow-auto">
-            <div className="panel-frame cut w-full max-w-md rise-in">
-              <div className="panel-in cut px-6 py-7 flex flex-col gap-4">
-                <div className="text-center">
-                  <div
-                    className={`font-disp text-3xl sm:text-4xl tracking-wide ${
-                      score >= run.target ? "text-volt" : "text-mag"
-                    }`}
-                  >
-                    {score >= run.target ? "ЦЕЛЬ ВЗЯТА!" : "ХОДЫ КОНЧИЛИСЬ"}
-                  </div>
-                  <div className="mt-1 text-sm text-dim">
-                    Заход №{run.runNo} завершён {score >= run.target ? "победой" : "без цели"}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
-                  <div className="panel-frame cut-sm">
-                    <div className="panel-in cut-sm p-3 text-center">
-                      <div className="font-disp text-[10px] tracking-[0.18em] text-cy">ОЧКИ</div>
-                      <CountUp value={score} className="font-disp text-2xl text-snow tabnum" />
-                    </div>
-                  </div>
-                  <div className="panel-frame cut-sm">
-                    <div className="panel-in cut-sm p-3 text-center">
-                      <div className="font-disp text-[10px] tracking-[0.18em] text-mag">ОПЫТ</div>
-                      <CountUp value={outcome.xpGain} prefix="+" className="font-disp text-2xl text-mag tabnum" />
-                    </div>
-                  </div>
-                </div>
-
-                {outcome.levelsGained > 0 ? (
-                  <div className="panel-frame cut-sm">
-                    <div
-                      className="panel-in cut-sm p-3 text-center"
-                      style={{ background: "linear-gradient(180deg,#2b2410,#171307)" }}
-                    >
-                      <div className="font-disp text-xl text-volt bolt-jitter inline-block">
-                        УРОВЕНЬ {outcome.next.level}!
-                      </div>
-                      <div className="text-sm text-amb mt-1">
-                        Теперь ходов на заход: <b className="font-disp text-volt">{outcome.newMoves}</b>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="text-center text-sm text-dim">
-                    До уровня {meta.level + 1}: {Math.max(0, xpNeed(meta.level) - meta.xp)} оп. Каждый уровень =
-                    больше ходов на заход.
-                  </div>
-                )}
-
-                <div className="flex flex-col gap-2.5 mt-1">
-                  <button
-                    className="btn-arcade cut-sm py-3 text-lg"
-                    onClick={() => {
-                      sfx.click();
-                      onRestart();
-                    }}
-                  >
-                    ЕЩЁ ЗАХОД — {movesFor(outcome.next.level)} ХОДОВ
-                  </button>
-                  <button
-                    className="btn-ghost cut-sm py-2.5"
-                    onClick={() => {
-                      sfx.click();
-                      onExit();
-                    }}
-                  >
-                    В МЕНЮ
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-      </main>
-
-      {/* подсказка по управлению */}
-      <footer className="text-center text-[11px] sm:text-xs text-dim px-2 pb-1">
-        Тяни фигуру в соседнюю клетку или кликни две соседние · <span className="text-cy">Стрелки + Пробел</span> — с
-        клавиатуры · <span className="text-cy">P</span> — пауза · Соединяй 2 молнии или звезду с фигурой вручную
-      </footer>
+        </div>
+      )}
     </div>
   );
 }
 
-function CountUp({ value, prefix = "", className = "" }: { value: number; prefix?: string; className?: string }) {
-  const [v, setV] = useState(0);
-  useEffect(() => {
-    let raf = 0;
-    const t0 = performance.now();
-    const tick = (t: number) => {
-      const p = clamp((t - t0) / 800, 0, 1);
-      setV(Math.round(value * easeOutQuad(p)));
-      if (p < 1) raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [value]);
-  return <div className={className}>{prefix + v}</div>;
+// ── мелкие компоненты ───────────────────────────────────
+function Stat({ label, value, accent, wide }: { label: string; value: string; accent?: string; wide?: boolean }) {
+  return (
+    <div className={`panel-frame cut-sm ${wide ? "col-span-2" : ""}`}>
+      <div className="panel-in cut-sm px-3 py-2">
+        <div className="font-body text-[10px] text-dim tracking-wider">{label}</div>
+        <div className={`font-disp text-lg tabnum ${accent ?? "text-snow"}`}>{value}</div>
+      </div>
+    </div>
+  );
 }
+
+function QuestGem({ color, size = 38 }: { color: number; size?: number }) {
+  const g = GEM_COLORS[color] ?? GEM_COLORS[0];
+  return (
+    <svg width={size} height={size} viewBox="0 0 48 48" aria-hidden>
+      <defs>
+        <linearGradient id={`qg-${color}`} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor={g.light} />
+          <stop offset="0.42" stopColor={g.base} />
+          <stop offset="1" stopColor={g.dark} />
+        </linearGradient>
+      </defs>
+      <rect x="8" y="8" width="32" height="32" rx="9" fill={`url(#qg-${color})`} stroke="rgba(255,255,255,0.4)" strokeWidth="1.6" />
+      <ellipse cx="19" cy="17" rx="6" ry="3.4" fill="rgba(255,255,255,0.32)" transform="rotate(-22 19 17)" />
+    </svg>
+  );
+}
+
+function BoltGlyph({ double = false }: { double?: boolean }) {
+  return (
+    <span className="inline-flex">
+      <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 fill-volt">
+        <polygon points="13 2 3 14 12 14 11 22 21 10 12 10" />
+      </svg>
+      {double && (
+        <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 fill-volt -ml-1">
+          <polygon points="13 2 3 14 12 14 11 22 21 10 12 10" transform="rotate(90 12 12)" />
+        </svg>
+      )}
+    </span>
+  );
+}
+
+function StarGlyph() {
+  return (
+    <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 fill-[#ffd64d]">
+      <polygon points="12,2 15.09,8.26 22,9.27 17,14.14 18.18,21.02 12,17.77 5.82,21.02 7,14.14 2,9.27 8.91,8.26" />
+    </svg>
+  );
+}
+
+function ArsenalRow({ kind, label }: { kind: Kind; label: string }) {
+  const g = GEM_COLORS[3];
+  return (
+    <li className="flex items-center gap-2.5">
+      <svg width="34" height="34" viewBox="0 0 48 48" className="shrink-0" aria-hidden>
+        <defs>
+          <linearGradient id={`ar-${kind}`} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stopColor={g.light} />
+            <stop offset="0.42" stopColor={g.base} />
+            <stop offset="1" stopColor={g.dark} />
+          </linearGradient>
+        </defs>
+        {kind === "star" ? (
+          <>
+            <circle cx="24" cy="24" r="17" fill="rgba(255,214,77,0.14)" />
+            <polygon
+              transform="translate(12,12)"
+              points="12,2 15.09,8.26 22,9.27 17,14.14 18.18,21.02 12,17.77 5.82,21.02 7,14.14 2,9.27 8.91,8.26"
+              fill="#ffd64d"
+              stroke="#fff6c9"
+              strokeWidth="1"
+            />
+          </>
+        ) : (
+          <>
+            <rect x="8" y="8" width="32" height="32" rx="9" fill={`url(#ar-${kind})`} stroke="rgba(255,255,255,0.35)" strokeWidth="1.4" />
+            <g transform="translate(12,12)">
+              {(kind === "lineV" || kind === "cross") && (
+                <polygon points="13,2 3,14 12,14 11,22 21,10 12,10" fill="#fff7cf" stroke="#e0a800" strokeWidth="0.9" />
+              )}
+              {(kind === "lineH" || kind === "cross") && (
+                <polygon points="13,2 3,14 12,14 11,22 21,10 12,10" transform="rotate(90 12 12)" fill="#fff7cf" stroke="#e0a800" strokeWidth="0.9" />
+              )}
+            </g>
+          </>
+        )}
+      </svg>
+      <span>{label}</span>
+    </li>
+  );
+}
+
+// вспомогательная заглушка, чтобы TS не ругался на неиспользуемые импорты
+export { drawStarShape as _drawStarShape };

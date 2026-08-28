@@ -62,8 +62,29 @@ export function GemSVG({ color = 0, kind = "normal", size = 46 }: { color?: numb
 
 export function BoltIcon({ className = "w-4 h-4" }: { className?: string }) {
   return (
-    <svg viewBox="0 0 24 24" className={className} aria-hidden>
+    <svg viewBox="0 0 24 24" className={className} aria-hidden fill="currentColor">
       <polygon points="13 2 3 14 12 14 11 22 21 10 12 10" />
+    </svg>
+  );
+}
+
+export function CoinIcon({ className = "w-4 h-4" }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden>
+      <circle cx="12" cy="12" r="10" fill="#c77f0a" />
+      <circle cx="12" cy="12" r="8.4" fill="#ffb424" />
+      <circle cx="12" cy="12" r="8.4" fill="none" stroke="#ffe9a8" strokeWidth="1.1" />
+      <polygon points="13.4 5.6 8.4 12.6 11.6 12.6 10.8 18.4 15.8 11.4 12.6 11.4" fill="#8a5606" />
+      <polygon points="13 5 8 12 11.2 12 10.4 17.8 15.4 10.8 12.2 10.8" fill="#fff0b8" />
+    </svg>
+  );
+}
+
+export function GearIcon({ className = "w-5 h-5" }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden fill="currentColor">
+      <path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Zm9 3.5a9 9 0 0 0-.16-1.66l2.03-1.58-2-3.46-2.4.96a9 9 0 0 0-2.87-1.66L15.2 2h-4l-.4 2.6a9 9 0 0 0-2.87 1.66l-2.4-.96-2 3.46 2.03 1.58A9.2 9.2 0 0 0 5.4 12c0 .56.06 1.12.16 1.66l-2.03 1.58 2 3.46 2.4-.96a9 9 0 0 0 2.87 1.66l.4 2.6h4l.4-2.6a9 9 0 0 0 2.87-1.66l2.4.96 2-3.46-2.03-1.58c.1-.54.16-1.1.16-1.66Z" transform="scale(0.92) translate(1,1)" />
+      <circle cx="12" cy="12" r="3.4" fill="#0e1531" />
     </svg>
   );
 }

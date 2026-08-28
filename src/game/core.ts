@@ -1,7 +1,7 @@
 // ── Базовые типы и константы движка «МОЛНИЕНОСНО» ──────────────────────────
 
-export const ROWS = 8;
-export const COLS = 8;
+export const ROWS = 10;
+export const COLS = 10;
 export const NCOLORS = 6;
 
 export type Kind = "normal" | "lineH" | "lineV" | "cross" | "star";
@@ -54,6 +54,15 @@ export interface StarBeam {
   to: Cell[];
 }
 
+/** События движка для экономики: монеты, экзотические ситуации */
+export type EngineEvent =
+  | { t: "bolts"; n: number } // сколько молний пальнуло (включая цепные)
+  | { t: "starBeams"; n: number } // звёзды, активированные чужим лучом
+  | { t: "runLen"; n: number } // длина самой длинной линии в каскаде
+  | { t: "made"; kind: Kind } // создана спец-фигура
+  | { t: "starStar"; n: number } // звезда+звезда: стёрто N фигур
+  | { t: "wipe"; n: number }; // полное стирание поля
+
 export type Step =
   | { t: "swap"; a: Cell; b: Cell; back: boolean }
   | {
@@ -66,6 +75,7 @@ export type Step =
       combo: number;
       shake: number;
       wipe: boolean;
+      events: EngineEvent[];
     }
   | { t: "fall"; drops: Drop[] }
   | { t: "shuffle"; grid: Grid };

@@ -101,6 +101,17 @@ export const sfx = {
   click(): void {
     tone({ f: 640, dur: 0.06, type: "square", vol: 0.1 });
   },
+  coin(): void {
+    tone({ f: 1180, f2: 1650, dur: 0.07, type: "square", vol: 0.09 });
+    tone({ f: 1560, f2: 2100, dur: 0.09, type: "triangle", vol: 0.09, delay: 0.05 });
+  },
+  quest(): void {
+    [700, 933, 1175, 1400].forEach((f, i) => tone({ f, dur: 0.1, type: "square", vol: 0.13, delay: i * 0.06 }));
+  },
+  exotic(): void {
+    tone({ f: 440, f2: 1320, dur: 0.22, type: "sawtooth", vol: 0.12 });
+    tone({ f: 880, f2: 1760, dur: 0.2, type: "triangle", vol: 0.1, delay: 0.06 });
+  },
   select(): void {
     tone({ f: 480, f2: 720, dur: 0.08, type: "triangle", vol: 0.14 });
   },

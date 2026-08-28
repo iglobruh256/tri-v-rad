@@ -1,40 +1,117 @@
-// Мета-прогрессия: уровень игрока растёт от опыта, а с уровнем растёт
-// количество ходов на каждый следующий заход.
+// Мета-прогрессия: монеты, прокачка, задания, промокоды и журнал экзотики.
+
+import { NCOLORS } from "./core";
+
+// ── экономика ───────────────────────────────────────────
+export const SCORE_INTERVAL = 500; // каждые N очков
+export const INTERVAL_COINS = 6; // монет за интервал
+export const BOLT_COINS = 8; // за создание молнии (4 в ряд)
+export const CROSS_COINS = BOLT_COINS * 2; // двойная молния — вдвое
+export const STAR_COINS = 12; // звезда — чуть больше молнии
+export const WIN_BONUS = 50; // + за каждый сэкономленный ход
+export const WIN_BONUS_PER_MOVE = 4;
+export const PROMO_CODE = "тест";
+export const PROMO_MOVES = 50;
+
+// ── типы ────────────────────────────────────────────────
+export interface Quest {
+  color: number;
+  goal: number;
+  progress: number;
+  tier: number; // сколько заданий уже выполнено — награды растут
+}
+
+export interface ExoticEntry {
+  id: number;
+  name: string;
+  detail: string;
+  coins: number;
+  run: number;
+  at: number;
+}
 
 export interface SaveData {
   v: number;
-  xp: number;
-  level: number;
-  runs: number; // сколько заходов сыграно
-  wins: number; // сколько заходов завершено с целью
-  best: number; // рекорд очков за заход
+  coins: number;
+  upMoves: number; // уровень прокачки «запас ходов» (+2 хода за уровень)
+  upMagnet: number; // уровень «магнит монет» (+10% монет за уровень)
+  quest: Quest;
+  exotics: ExoticEntry[];
+  promoUsed: boolean;
+  pendingPromoMoves: number; // ждёт следующего захода
+  runs: number;
+  wins: number;
+  best: number;
 }
 
-export interface RunResult {
-  score: number;
-  won: boolean;
-  movesLeft: number;
+const SAVE_KEY = "molnienosno.save.v2";
+
+// ── формулы ─────────────────────────────────────────────
+export const questGoal = (tier: number): number => Math.min(24 + tier * 6, 90);
+export const questReward = (tier: number): number => 60 + tier * 20; // «много денег»
+
+export function makeQuest(tier: number, prevColor?: number): Quest {
+  let color = Math.floor(Math.random() * NCOLORS);
+  if (prevColor !== undefined && prevColor === color) color = (color + 1 + Math.floor(Math.random() * (NCOLORS - 1))) % NCOLORS;
+  return { color, goal: questGoal(tier), progress: 0, tier };
 }
 
-const SAVE_KEY = "molnienosno.save.v1";
+export const baseMovesFor = (upMoves: number): number => Math.min(14 + upMoves * 2, 40);
+export const coinMult = (upMagnet: number): number => 1 + upMagnet * 0.1;
+export const movesUpgradeCost = (lvl: number): number => Math.round((150 * Math.pow(1.7, lvl)) / 10) * 10;
+export const magnetUpgradeCost = (lvl: number): number => Math.round((250 * Math.pow(1.8, lvl)) / 10) * 10;
+export const MAX_MOVES_LVL = 13; // 14 + 26 = 40 базовых ходов
+export const MAX_MAGNET_LVL = 10;
 
-export const DEFAULT_SAVE: SaveData = { v: 1, xp: 0, level: 1, runs: 0, wins: 0, best: 0 };
+/** Цель по очкам для захода №run (доска 10×10 — очков больше) */
+export const targetFor = (run: number): number => 2600 + (run - 1) * 1300;
+
+export function defaultSave(): SaveData {
+  return {
+    v: 2,
+    coins: 0,
+    upMoves: 0,
+    upMagnet: 0,
+    quest: makeQuest(0),
+    exotics: [],
+    promoUsed: false,
+    pendingPromoMoves: 0,
+    runs: 0,
+    wins: 0,
+    best: 0,
+  };
+}
 
 export function loadSave(): SaveData {
+  const def = defaultSave();
   try {
     const raw = localStorage.getItem(SAVE_KEY);
-    if (!raw) return { ...DEFAULT_SAVE };
-    const parsed = JSON.parse(raw) as Partial<SaveData>;
+    if (!raw) return def;
+    const p = JSON.parse(raw) as Partial<SaveData>;
+    const quest =
+      p.quest && typeof p.quest.goal === "number" && typeof p.quest.color === "number"
+        ? {
+            color: Math.min(Math.max(0, p.quest.color), NCOLORS - 1),
+            goal: Math.max(1, p.quest.goal),
+            progress: Math.max(0, p.quest.progress || 0),
+            tier: Math.max(0, p.quest.tier || 0),
+          }
+        : def.quest;
     return {
-      v: 1,
-      xp: Math.max(0, Number(parsed.xp) || 0),
-      level: Math.max(1, Number(parsed.level) || 1),
-      runs: Math.max(0, Number(parsed.runs) || 0),
-      wins: Math.max(0, Number(parsed.wins) || 0),
-      best: Math.max(0, Number(parsed.best) || 0),
+      v: 2,
+      coins: Math.max(0, Number(p.coins) || 0),
+      upMoves: Math.min(Math.max(0, Number(p.upMoves) || 0), MAX_MOVES_LVL),
+      upMagnet: Math.min(Math.max(0, Number(p.upMagnet) || 0), MAX_MAGNET_LVL),
+      quest,
+      exotics: Array.isArray(p.exotics) ? (p.exotics as ExoticEntry[]).slice(0, 50) : [],
+      promoUsed: !!p.promoUsed,
+      pendingPromoMoves: Math.max(0, Number(p.pendingPromoMoves) || 0),
+      runs: Math.max(0, Number(p.runs) || 0),
+      wins: Math.max(0, Number(p.wins) || 0),
+      best: Math.max(0, Number(p.best) || 0),
     };
   } catch {
-    return { ...DEFAULT_SAVE };
+    return def;
   }
 }
 
@@ -44,41 +121,4 @@ export function persistSave(s: SaveData): void {
   } catch {
     /* noop */
   }
-}
-
-/** Сколько опыта нужно для перехода с уровня level на level+1 */
-export const xpNeed = (level: number): number => 100 + (level - 1) * 70;
-
-/** Ходов на заход при данном уровне игрока — главная награда прокачки */
-export const movesFor = (level: number): number => Math.min(12 + level * 2, 40);
-
-/** Цель по очкам для захода №run */
-export const targetFor = (run: number): number => 1500 + (run - 1) * 900;
-
-export interface ApplyOutcome {
-  next: SaveData;
-  xpGain: number;
-  levelsGained: number;
-  newMoves: number;
-}
-
-export function applyRun(save: SaveData, res: RunResult): ApplyOutcome {
-  let xp = save.xp + Math.round(res.score / 30) + (res.won ? res.movesLeft * 8 : 0);
-  let level = save.level;
-  let levelsGained = 0;
-  while (xp >= xpNeed(level)) {
-    xp -= xpNeed(level);
-    level += 1;
-    levelsGained += 1;
-    if (level > 999) break;
-  }
-  const next: SaveData = {
-    v: 1,
-    xp,
-    level,
-    runs: save.runs + 1,
-    wins: save.wins + (res.won ? 1 : 0),
-    best: Math.max(save.best, res.score),
-  };
-  return { next, xpGain: Math.round(res.score / 30) + (res.won ? res.movesLeft * 8 : 0), levelsGained, newMoves: movesFor(level) };
 }
