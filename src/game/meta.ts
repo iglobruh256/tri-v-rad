@@ -14,6 +14,31 @@ export const PROMO_CODE = "тест";
 export const PROMO_MOVES = 50;
 export const PROMO_COINS = 1000; // промокод даёт ещё и «много-много денег»
 
+// ── способности (усилители) ────────────────────────────
+export type AbilityId = "hammer" | "rod" | "paint" | "clone";
+export const ABILITY_IDS: AbilityId[] = ["hammer", "rod", "paint", "clone"];
+export const ABILITY_MAX_LVL = 3;
+
+/** Цена повышения уровня способности (lvl → lvl+1) */
+export const abilityCost = (id: AbilityId, lvl: number): number => {
+  const base = { hammer: 200, rod: 280, paint: 160, clone: 240 }[id];
+  return Math.round((base * Math.pow(2.1, lvl)) / 10) * 10;
+};
+
+/** КД в ходах; индекс = уровень способности − 1 */
+export const HAMMER_CD = {
+  single: [4, 4, 3],
+  cross: [6, 6, 5],
+  box: [8, 8, 8],
+} as const;
+export const ROD_CD = [6, 8, 10];
+export const ROD_STAR_CD = 25; // жезл по звезде (L3) — очень долго
+export const PAINT_CD = [5, 5, 4];
+export const PAINT_BOLT_SURCHARGE = 3; // перекраска молнии дороже
+export const PAINT_STAR_SURCHARGE = 8; // работа со звездой дороже
+export const PAINT_STAR_WIPE_CD = 20; // L3: покраска звезды = полное стирание
+export const CLONE_CD = [6, 8, 10];
+
 // ── типы ────────────────────────────────────────────────
 export interface Quest {
   id: number;
@@ -38,11 +63,16 @@ export interface SaveData {
   upMoves: number; // «запас ходов» (+2 хода за уровень)
   upMagnet: number; // «магнит монет» (+10% монет за уровень)
   upQuests: number; // «доп. контракты» (+1 одновременное задание за уровень)
+  upHammer: number; // уровень способности «Молот» (0 = не куплена)
+  upRod: number; // «Электрожезл»
+  upPaint: number; // «Краски»
+  upClone: number; // «Двойник»
   quests: Quest[]; // активные задания (1..NCOLORS)
   questsDone: number; // сколько заданий выполнено всего — растит награды
   exotics: ExoticEntry[];
   promoUsed: boolean;
   pendingPromoMoves: number; // ждёт следующего захода
+  tutorialDone: boolean; // пройден ли нулевой (обучающий) заход
   runs: number;
   wins: number;
   best: number;
@@ -87,11 +117,16 @@ export function defaultSave(): SaveData {
     upMoves: 0,
     upMagnet: 0,
     upQuests: 0,
+    upHammer: 0,
+    upRod: 0,
+    upPaint: 0,
+    upClone: 0,
     quests: [makeQuest(0)],
     questsDone: 0,
     exotics: [],
     promoUsed: false,
     pendingPromoMoves: 0,
+    tutorialDone: false,
     runs: 0,
     wins: 0,
     best: 0,
@@ -151,11 +186,16 @@ export function loadSave(): SaveData {
       upMoves: Math.min(Math.max(0, Number(p.upMoves) || 0), MAX_MOVES_LVL),
       upMagnet: Math.min(Math.max(0, Number(p.upMagnet) || 0), MAX_MAGNET_LVL),
       upQuests,
+      upHammer: Math.min(Math.max(0, Number(p.upHammer) || 0), ABILITY_MAX_LVL),
+      upRod: Math.min(Math.max(0, Number(p.upRod) || 0), ABILITY_MAX_LVL),
+      upPaint: Math.min(Math.max(0, Number(p.upPaint) || 0), ABILITY_MAX_LVL),
+      upClone: Math.min(Math.max(0, Number(p.upClone) || 0), ABILITY_MAX_LVL),
       quests,
       questsDone,
       exotics: Array.isArray(p.exotics) ? (p.exotics as ExoticEntry[]).slice(0, 50) : [],
       promoUsed: !!p.promoUsed,
       pendingPromoMoves: Math.max(0, Number(p.pendingPromoMoves) || 0),
+      tutorialDone: !!p.tutorialDone,
       runs: Math.max(0, Number(p.runs) || 0),
       wins: Math.max(0, Number(p.wins) || 0),
       best: Math.max(0, Number(p.best) || 0),

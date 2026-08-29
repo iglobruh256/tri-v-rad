@@ -533,4 +533,173 @@ export class Engine {
     this.grid = this.freshBoard();
     return { t: "shuffle", grid: this.grid };
   }
+
+  // ── способности (усилители) ───────────────────────────
+
+  /** Молот: разрушить набор клеток (без ковки спец-фигур), с цепными активациями */
+  useHammer(cells: Cell[]): Step[] {
+    const steps: Step[] = [];
+    const destroy = new Set<number>();
+    cells.forEach(({ r, c }) => {
+      if (r >= 0 && c >= 0 && r < ROWS && c < COLS && this.grid[r][c]) destroy.add(keyOf(r, c));
+    });
+    if (!destroy.size) return steps;
+    const q: Cell[] = [];
+    destroy.forEach((k) => {
+      const { r, c } = cellOf(k);
+      const p = this.grid[r][c];
+      if (p && (isBolt(p.kind) || p.kind === "star")) q.push({ r, c });
+    });
+    const beams: Beam[] = [];
+    const starBeams: StarBeam[] = [];
+    const events: EngineEvent[] = [];
+    this.processQueue(destroy, q, beams, starBeams, events);
+    this.pushDestroy(steps, destroy, beams, starBeams, [], 1, false, events);
+    this.applyDestroy(destroy, []);
+    steps.push(this.gravity(this.snapshot()));
+    this.cascade(steps, null);
+    return steps;
+  }
+
+  /** Жезл: наделить фигуру молнией или повысить до двойной. Возвращает результат. */
+  chargeBolt(r: number, c: number, dir: Dir): "charged" | "upgraded" | "none" {
+    const p = this.grid[r][c];
+    if (!p || p.kind === "star") return "none";
+    if (p.kind === "normal") {
+      p.kind = dir === "h" ? "lineH" : "lineV";
+      return "charged";
+    }
+    if (p.kind === "lineH" || p.kind === "lineV") {
+      p.kind = "cross";
+      return "upgraded";
+    }
+    return "none";
+  }
+
+  /** Жезл L3 / звезда: мгновенная активация фигуры. Молния — бьёт, звезда — стирает всё поле. */
+  activateAt(r: number, c: number): Step[] {
+    const p = this.grid[r][c];
+    if (!p) return [];
+    if (p.kind === "star") return this.fullWipe({ r, c });
+    if (isBolt(p.kind)) {
+      const steps: Step[] = [];
+      this.boltCombo(steps, [{ r, c }]);
+      return steps;
+    }
+    return [];
+  }
+
+  /** Полное стирание поля (звезда+звезда / жезл по звезде): молнии палят для эффекта */
+  fullWipe(at: Cell): Step[] {
+    const steps: Step[] = [];
+    const destroy = new Set<number>();
+    const q: Cell[] = [];
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        destroy.add(keyOf(r, c));
+        const p = this.grid[r][c];
+        if (p && isBolt(p.kind)) q.push({ r, c });
+      }
+    }
+    const beams: Beam[] = [];
+    const starBeams: StarBeam[] = [];
+    const events: EngineEvent[] = [{ t: "wipe", n: destroy.size }];
+    this.processQueue(destroy, q, beams, starBeams, events, { wipe: true });
+    void at;
+    this.pushDestroy(steps, destroy, beams, starBeams, [], 1, true, events);
+    this.applyDestroy(destroy, []);
+    steps.push(this.gravity(this.snapshot()));
+    this.cascade(steps, null);
+    return steps;
+  }
+
+  /** Звезда стирает указанный цвет (для «красок» по звезде) */
+  blastColor(from: Cell, color: number): Step[] {
+    const steps: Step[] = [];
+    const destroy = new Set<number>([keyOf(from.r, from.c)]);
+    const q: Cell[] = [];
+    const to: Cell[] = [];
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const p = this.grid[r][c];
+        if (p && p.kind !== "star" && p.color === color) {
+          destroy.add(keyOf(r, c));
+          to.push({ r, c });
+          if (isBolt(p.kind)) q.push({ r, c });
+        }
+      }
+    }
+    const beams: Beam[] = [];
+    const starBeams: StarBeam[] = [{ from, to }];
+    const events: EngineEvent[] = [];
+    this.processQueue(destroy, q, beams, starBeams, events);
+    this.pushDestroy(steps, destroy, beams, starBeams, [], 1, false, events);
+    this.applyDestroy(destroy, []);
+    steps.push(this.gravity(this.snapshot()));
+    this.cascade(steps, null);
+    return steps;
+  }
+
+  /** Краски: перекрасить фигуру. Перекрас может сразу создать матч — каскад запустится. */
+  paintPiece(r: number, c: number, color: number): Step[] {
+    const p = this.grid[r][c];
+    if (!p) return [];
+    if (p.kind === "star") return this.blastColor({ r, c }, color);
+    p.color = color;
+    const steps: Step[] = [];
+    this.cascade(steps, { r, c });
+    return steps;
+  }
+
+  /** Двойник: скопировать фигуру в соседние клетки (L1 — только цвет, L2+ — и тип) */
+  clonePiece(src: Cell, dsts: Cell[], copyKind: boolean): Step[] {
+    const s = this.grid[src.r][src.c];
+    if (!s) return [];
+    let any = false;
+    dsts.forEach((d) => {
+      const p = this.grid[d.r]?.[d.c];
+      if (!p || p.kind === "star") return;
+      p.color = s.color;
+      p.kind = copyKind && s.kind !== "star" ? s.kind : "normal";
+      any = true;
+    });
+    if (!any) return [];
+    const steps: Step[] = [];
+    this.cascade(steps, dsts[0]);
+    return steps;
+  }
+
+  // ── обучающая доска (нулевой заход) ───────────────────
+
+  /**
+   * Детерминированная доска без матчей (узор (r*3+c)%6) с тремя подстроенными
+   * комбинациями: 3 в ряд, 4 в ряд (молния), 5 в ряд (звезда).
+   */
+  loadTutorialBoard(): void {
+    const g: Grid = Array.from({ length: ROWS }, (_, r) =>
+      Array.from({ length: COLS }, (_, c) => mk((r * 3 + c) % NCOLORS))
+    );
+    const paint = (r: number, c: number, color: number): void => {
+      g[r][c]!.color = color;
+    };
+    // свап A: (5,3)<->(5,4) → три красных в ряд 5:1..3
+    paint(5, 1, 0);
+    paint(5, 2, 0);
+    paint(5, 3, 1);
+    paint(5, 4, 0);
+    // свап B: (8,3)<->(7,3) → четыре зелёных в ряд 8:1..4 → молния
+    paint(8, 1, 2);
+    paint(8, 2, 2);
+    paint(8, 3, 3);
+    paint(8, 4, 2);
+    paint(7, 3, 2);
+    // свап C: (2,3)<->(1,3) → пять синих в ряд 2:1..5 → звезда в (2,3)
+    paint(2, 1, 4);
+    paint(2, 2, 4);
+    paint(2, 3, 5);
+    paint(2, 4, 4);
+    paint(2, 5, 4);
+    paint(1, 3, 4);
+    this.grid = g;
+  }
 }

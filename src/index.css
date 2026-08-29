@@ -196,6 +196,33 @@ body {
     0 0 26px rgba(255, 230, 0, 0.22);
 }
 
+/* глитч «скомпрометированного» обучения */
+@keyframes glitch-jitter {
+  0%, 100% { transform: translate(0, 0); }
+  20% { transform: translate(-3px, 1px) skewX(1.5deg); }
+  40% { transform: translate(3px, -2px); }
+  60% { transform: translate(-2px, 2px) skewX(-2deg); }
+  80% { transform: translate(2px, 1px); }
+}
+.glitch-text {
+  animation: glitch-jitter 0.28s steps(2) infinite;
+  text-shadow:
+    2px 0 rgba(255, 77, 94, 0.75),
+    -2px 0 rgba(63, 169, 255, 0.75);
+}
+.glitch-bg {
+  background:
+    repeating-linear-gradient(0deg, rgba(255, 77, 94, 0.06) 0px, rgba(255, 77, 94, 0.06) 2px, transparent 2px, transparent 5px),
+    repeating-linear-gradient(90deg, rgba(63, 169, 255, 0.05) 0px, transparent 2px, transparent 26px),
+    rgba(4, 7, 16, 0.9);
+  animation: glitch-flash 0.9s steps(3) infinite;
+}
+@keyframes glitch-flash {
+  0%, 100% { opacity: 0.94; }
+  33% { opacity: 0.82; }
+  66% { opacity: 0.9; }
+}
+
 ::-webkit-scrollbar { width: 10px; }
 ::-webkit-scrollbar-track { background: #0a0f26; }
 ::-webkit-scrollbar-thumb { background: #2e3c74; border: 2px solid #0a0f26; }

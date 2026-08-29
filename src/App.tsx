@@ -1,14 +1,17 @@
 // Корень приложения: меню (копилка, кузница прокачки, заход), игра, настройки.
 import { useState } from "react";
-import MatchGame, { type RunEnd, type RunInfo } from "./game/MatchGame";
+import MatchGame, { AbilityIcon, type RunEnd, type RunInfo } from "./game/MatchGame";
 import { sfx } from "./game/audio";
 import {
+  ABILITY_IDS,
+  ABILITY_MAX_LVL,
   MAX_MAGNET_LVL,
   MAX_MOVES_LVL,
   MAX_QUESTS_LVL,
   PROMO_CODE,
   PROMO_COINS,
   PROMO_MOVES,
+  abilityCost,
   baseMovesFor,
   coinMult,
   defaultSave,

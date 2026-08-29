@@ -7,6 +7,7 @@ import {
   GEM_COLORS,
   ROWS,
   clamp,
+  isBolt as isBoltKind,
   easeInQuad,
   easeOutBack,
   easeOutQuad,
@@ -25,17 +26,35 @@ import { drawGem, drawStarShape, roundedRectPath } from "./draw";
 import { sfx } from "./audio";
 import {
   BOLT_COINS,
+  CLONE_CD,
   CROSS_COINS,
+  HAMMER_CD,
   INTERVAL_COINS,
+  PAINT_BOLT_SURCHARGE,
+  PAINT_CD,
+  PAINT_STAR_SURCHARGE,
+  PAINT_STAR_WIPE_CD,
+  ROD_CD,
+  ROD_STAR_CD,
   SCORE_INTERVAL,
   STAR_COINS,
   WIN_BONUS,
   WIN_BONUS_PER_MOVE,
   makeQuest,
   questReward,
+  type AbilityId,
   type ExoticEntry,
   type Quest,
 } from "./meta";
+
+export type HammerShape = "single" | "cross" | "box";
+export type RodMode = "charge" | "fire";
+export type ToolState =
+  | null
+  | { id: "hammer" }
+  | { id: "rod"; mode: RodMode }
+  | { id: "paint"; color: number | null }
+  | { id: "clone"; src: Cell | null };
 
 // ── типы анимаций ───────────────────────────────────────
 // grid — снапшот доски на момент шага; рендер рисует «живые» фигуры из него,
@@ -108,6 +127,7 @@ export interface RunInfo {
   moves: number;
   target: number;
   bonusMoves: number; // промо-бонус, уже включён в moves
+  tutorial?: boolean; // нулевой (обучающий) заход
 }
 
 export interface RunEnd {
@@ -119,17 +139,33 @@ export interface RunEnd {
   exotics: ExoticEntry[];
 }
 
+export interface AbilityLevels {
+  hammer: number;
+  rod: number;
+  paint: number;
+  clone: number;
+}
+
 interface Props {
   run: RunInfo;
   quests: Quest[];
   questsDone: number;
   coinMultiplier: number;
+  abilityLevels: AbilityLevels;
   muted: boolean;
   onToggleMute: () => void;
   onOpenSettings: () => void;
   onFinish: (r: RunEnd) => void;
   onExit: () => void;
 }
+
+// ── описание способностей для панели ────────────────────
+const ABILITY_LIST: { id: AbilityId; name: string; hint: string }[] = [
+  { id: "hammer", name: "МОЛОТ", hint: "Ломает фигуры: точка / крест / 3×3" },
+  { id: "rod", name: "ЖЕЗЛ", hint: "Кует и активирует молнии, будит звёзды" },
+  { id: "paint", name: "КРАСКИ", hint: "Перекрашивает фигуру в выбранный цвет" },
+  { id: "clone", name: "ДВОЙНИК", hint: "Копирует фигуру в соседнюю клетку" },
+];
 
 // награды за экзотические ситуации (базовые, до магнита)
 const EXOTIC_REWARDS = {
@@ -147,6 +183,7 @@ export default function MatchGame({
   quests: initialQuests,
   questsDone: initialQuestsDone,
   coinMultiplier,
+  abilityLevels,
   muted,
   onToggleMute,
   onOpenSettings,
@@ -162,17 +199,44 @@ export default function MatchGame({
   const [questUi, setQuestUi] = useState<Quest[]>(initialQuests);
   const [paused, setPaused] = useState(false);
   const [result, setResult] = useState<RunEnd | null>(null);
-  const [promoToast, setPromoToast] = useState(run.bonusMoves > 0);
+  const [promoToast, setPromoToast] = useState(run.bonusMoves > 0 && !run.tutorial);
+  const [toolUi, setToolUi] = useState<ToolState>(null);
+  const [cdsUi, setCdsUi] = useState<Record<AbilityId, number>>({ hammer: 0, rod: 0, paint: 0, clone: 0 });
+  const [tutStageUi, setTutStageUi] = useState(0);
+  const [glitchPhase, setGlitchPhase] = useState(-1);
+  const [shapeUi, setShapeUi] = useState<HammerShape>("single");
+  const [rodDirUi, setRodDirUi] = useState<"h" | "v">("h");
 
   // ── refs движка/рендера ──
   const st = useRef({
-    engine: new Engine(),
+    engine: (() => {
+      const e = new Engine();
+      if (run.tutorial) e.loadTutorialBoard();
+      return e;
+    })(),
     anim: null as Anim | null,
     queue: [] as Step[],
     selected: null as Cell | null,
     hover: null as Cell | null,
     score: 0,
     movesLeft: run.moves,
+    // цель: сбрасывается и растёт при каждом взятии
+    level: 1,
+    levelScore: 0,
+    target: run.target,
+    targetHit: false,
+    // способности
+    cds: { hammer: 0, rod: 0, paint: 0, clone: 0 } as Record<AbilityId, number>,
+    lvls: { ...abilityLevels },
+    hammerShape: "single" as HammerShape,
+    rodDir: "h" as "h" | "v",
+    paintColor: null as number | null,
+    cloneSrc: null as Cell | null,
+    // обучение
+    tutStage: 0,
+    tutStar: null as Cell | null,
+    glitch: false,
+    tool: null as ToolState,
     particles: [] as Particle[],
     floats: [] as FloatText[],
     bolts: [] as BoltFx[],
@@ -188,7 +252,6 @@ export default function MatchGame({
     lastInputWasSwap: false,
     dead: false,
     prevGrid: null as Grid | null,
-    targetHit: false, // цель взята — играем дальше, заход не обрывается
     // экономика
     coins: 0,
     mult: coinMultiplier,
@@ -360,6 +423,292 @@ export default function MatchGame({
     []
   );
 
+  // ── способности и обучение ────────────────────────────
+  const setTool = (t: ToolState): void => {
+    const s = st.current;
+    s.tool = t;
+    s.cloneSrc = null;
+    s.paintColor = t && t.id === "paint" ? t.color : null;
+    setToolUi(t);
+    sfx.click();
+  };
+
+  const activateAbility = (id: AbilityId): void => {
+    const s = st.current;
+    const lvl = s.lvls[id];
+    if (lvl <= 0 || paused || result || s.finished || s.glitch) return;
+    if (s.anim || s.queue.length) return;
+    if (s.cds[id] > 0) {
+      hint(`ПЕРЕЗАРЯДКА: ${s.cds[id]} ХОД.`);
+      return;
+    }
+    if (s.tool?.id === id) {
+      setTool(null);
+      return;
+    }
+    if (id === "hammer") {
+      // форма по уровню: 1 — точка, 2 — крест, 3 — любая
+      const sh: HammerShape = lvl === 1 ? "single" : lvl === 2 ? "cross" : s.hammerShape;
+      s.hammerShape = sh;
+      setShapeUi(sh);
+      setTool({ id: "hammer" });
+      return;
+    }
+    if (id === "rod") {
+      setTool({ id: "rod", mode: "charge" });
+      return;
+    }
+    if (id === "paint") {
+      setTool({ id: "paint", color: null });
+      return;
+    }
+    setTool({ id: "clone", src: null });
+  };
+
+  const queueSteps = (steps: Step[]): void => {
+    const s = st.current;
+    s.queue.push(...steps);
+    s.selected = null;
+    s.lastInputWasSwap = true; // чтобы отработали хвостовые проверки (каскад, перемешивание)
+  };
+
+  const hint = (text: string): void => {
+    const s = st.current;
+    sfx.bad();
+    s.shake = Math.max(s.shake, 4);
+    addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2), text, "#ff4d5e", Math.round(s.cell * 0.34), true);
+  };
+
+  const cellsForHammer = (cell: Cell, shape: HammerShape): Cell[] => {
+    const { r, c } = cell;
+    if (shape === "cross")
+      return [cell, { r: r - 1, c }, { r: r + 1, c }, { r, c: c - 1 }, { r, c: c + 1 }];
+    if (shape === "box") {
+      const out: Cell[] = [];
+      for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) out.push({ r: r + dr, c: c + dc });
+      return out;
+    }
+    return [cell];
+  };
+
+  const useAbilityOn = (cell: Cell): void => {
+    const s = st.current;
+    const t = s.tool;
+    if (!t || s.anim || s.queue.length || s.finished || s.glitch) return;
+    const lvl = s.lvls[t.id];
+    if (lvl <= 0) return;
+    if (s.cds[t.id] > 0) {
+      hint(`ПЕРЕЗАРЯДКА: ${s.cds[t.id]} ХОД.`);
+      return;
+    }
+    const piece = s.engine.grid[cell.r]?.[cell.c];
+    if (!piece) return;
+
+    if (t.id === "hammer") {
+      const shape = s.hammerShape;
+      const steps = s.engine.useHammer(cellsForHammer(cell, shape));
+      if (!steps.length) return;
+      s.cds.hammer = HAMMER_CD[shape][lvl - 1];
+      sfx.beam();
+      s.shake = Math.max(s.shake, shape === "box" ? 12 : 7);
+      burst(cell.r, cell.c, "#ffffff", 14, 4.5);
+      queueSteps(steps);
+      setToolUi(null);
+      s.tool = null;
+      bumpCds();
+      return;
+    }
+
+    if (t.id === "rod") {
+      if (piece.kind === "star") {
+        if (lvl < 3) {
+          hint("ЗВЕЗДА ПОДДАЁТСЯ ТОЛЬКО ЖЕЗЛУ 3 УР.");
+          return;
+        }
+        const steps = s.engine.fullWipe(cell);
+        s.cds.rod = ROD_STAR_CD;
+        sfx.wipe();
+        queueSteps(steps);
+      } else if (t.mode === "fire") {
+        if (lvl < 2 || !isBoltKind(piece.kind)) {
+          hint("АКТИВИРОВАТЬ МОЖНО ТОЛЬКО МОЛНИЮ");
+          return;
+        }
+        const steps = s.engine.activateAt(cell.r, cell.c);
+        if (!steps.length) return;
+        s.cds.rod = ROD_CD[lvl - 1];
+        sfx.beam();
+        queueSteps(steps);
+      } else {
+        // зарядка
+        if (lvl >= 2 && piece.kind === "normal") {
+          s.engine.chargeBolt(cell.r, cell.c, s.rodDir);
+          s.engine.chargeBolt(cell.r, cell.c, s.rodDir === "h" ? "v" : "h");
+        } else {
+          const res = s.engine.chargeBolt(cell.r, cell.c, s.rodDir);
+          if (res === "none") {
+            hint("УЖЕ ДВОЙНАЯ МОЛНИЯ");
+            return;
+          }
+        }
+        burst(cell.r, cell.c, "#ffe600", 12, 3.6);
+        addFloat(cell.r, cell.c, lvl >= 2 && piece.kind === "normal" ? "ДВОЙНАЯ МОЛНИЯ!" : "+МОЛНИЯ", "#ffe600", Math.round(s.cell * 0.34), true);
+        sfx.star();
+        s.cds.rod = ROD_CD[lvl - 1];
+        if (lvl >= 3) {
+          const steps = s.engine.activateAt(cell.r, cell.c);
+          if (steps.length) queueSteps(steps);
+        }
+      }
+      setToolUi(null);
+      s.tool = null;
+      bumpCds();
+      return;
+    }
+
+    if (t.id === "paint") {
+      const color = t.color;
+      if (color === null) {
+        hint("СНАЧАЛА ВЫБЕРИ ЦВЕТ НА ПАНЕЛИ");
+        return;
+      }
+      if (piece.kind === "star") {
+        const steps = lvl >= 3 ? s.engine.fullWipe(cell) : s.engine.blastColor(cell, color);
+        s.cds.paint = lvl >= 3 ? PAINT_STAR_WIPE_CD : PAINT_CD[lvl - 1] + PAINT_STAR_SURCHARGE;
+        sfx.star();
+        queueSteps(steps);
+      } else {
+        if (piece.color === color) {
+          hint("ФИГУРА УЖЕ ЭТОГО ЦВЕТА");
+          return;
+        }
+        const origColor = piece.color;
+        const wasBolt = isBoltKind(piece.kind);
+        let steps = s.engine.paintPiece(cell.r, cell.c, color);
+        if (lvl >= 2) {
+          // двойной мазок: ещё одна фигура исходного цвета где-то на поле
+          const candidates: Cell[] = [];
+          s.engine.grid.forEach((row, r) =>
+            row.forEach((p, c) => {
+              if (p && p.kind !== "star" && p.color === origColor && !(r === cell.r && c === cell.c)) candidates.push({ r, c });
+            })
+          );
+          if (candidates.length) {
+            const c2 = candidates[Math.floor(Math.random() * candidates.length)];
+            steps = steps.concat(s.engine.paintPiece(c2.r, c2.c, color));
+            burst(c2.r, c2.c, GEM_COLORS[color]?.base ?? "#ffffff", 8, 3);
+          }
+        }
+        s.cds.paint = PAINT_CD[lvl - 1] + (wasBolt ? PAINT_BOLT_SURCHARGE : 0);
+        burst(cell.r, cell.c, GEM_COLORS[color]?.base ?? "#ffffff", 12, 3.4);
+        sfx.pop(1);
+        if (steps.length) queueSteps(steps);
+      }
+      setToolUi(null);
+      s.tool = null;
+      bumpCds();
+      return;
+    }
+
+    if (t.id === "clone") {
+      if (!s.cloneSrc) {
+        if (piece.kind === "star") {
+          hint("ЗВЕЗДУ СКОПИРОВАТЬ НЕЛЬЗЯ");
+          return;
+        }
+        s.cloneSrc = cell;
+        setToolUi({ id: "clone", src: cell });
+        sfx.select();
+        addFloat(cell.r, cell.c, "ТЕПЕРЬ ЦЕЛЬ РЯДОМ", "#3fa9ff", Math.round(s.cell * 0.3), true);
+        return;
+      }
+      const src = s.cloneSrc;
+      const dist = Math.abs(src.r - cell.r) + Math.abs(src.c - cell.c);
+      if (src.r === cell.r && src.c === cell.c) {
+        s.cloneSrc = null;
+        setToolUi({ id: "clone", src: null });
+        return;
+      }
+      if (dist !== 1) {
+        hint("ЦЕЛЬ ДОЛЖНА БЫТЬ ВПЛОТНУЮ");
+        return;
+      }
+      const dsts: Cell[] = [cell];
+      if (lvl >= 3) {
+        const dr = Math.sign(cell.r - src.r);
+        const dc = Math.sign(cell.c - src.c);
+        dsts.push({ r: cell.r + dr, c: cell.c + dc });
+      }
+      const steps = s.engine.clonePiece(src, dsts, lvl >= 2);
+      if (!steps.length) {
+        hint("НЕЛЬЗЯ КОПИРОВАТЬ НА ЗВЕЗДУ");
+        return;
+      }
+      s.cds.clone = CLONE_CD[lvl - 1];
+      burst(cell.r, cell.c, GEM_COLORS[piece.color]?.base ?? "#ffffff", 12, 3.4);
+      sfx.swap();
+      queueSteps(steps);
+      s.cloneSrc = null;
+      setToolUi(null);
+      s.tool = null;
+      bumpCds();
+    }
+  };
+
+  const bumpCds = (): void => setCdsUi({ ...st.current.cds });
+
+  // ── обучение (нулевой заход) ──────────────────────────
+  const TUT_PAIRS: [Cell, Cell][] = [
+    [{ r: 5, c: 3 }, { r: 5, c: 4 }],
+    [{ r: 8, c: 3 }, { r: 7, c: 3 }],
+    [{ r: 2, c: 3 }, { r: 1, c: 3 }],
+  ];
+
+  const advanceTutorial = (): void => {
+    const s = st.current;
+    if (!run.tutorial || s.glitch || s.finished) return;
+    if (s.tutStage < 3) {
+      // после свапа C ловим родившуюся звезду
+      if (s.tutStage === 2 && s.tutStar) {
+        s.tutStage = 3;
+        setTutStageUi(3);
+        return;
+      }
+      if (s.tutStage < 2) {
+        s.tutStage += 1;
+        setTutStageUi(s.tutStage);
+      }
+      return;
+    }
+    // этап 3 завершён — глитч
+    startGlitch();
+  };
+
+  const startGlitch = (): void => {
+    const s = st.current;
+    if (s.glitch || s.finished) return;
+    s.glitch = true;
+    s.finished = true;
+    sfx.bad();
+    setGlitchPhase(0);
+    setTimeout(() => setGlitchPhase(1), 700);
+    setTimeout(() => {
+      setGlitchPhase(2);
+      sfx.lose();
+    }, 1700);
+    setTimeout(() => setGlitchPhase(3), 2700);
+    setTimeout(() => {
+      onFinish({
+        score: s.score,
+        won: true,
+        coins: s.coins,
+        quests: s.quests.map((q) => ({ ...q })),
+        questsDone: s.questsDone,
+        exotics: [...s.exoticsRun],
+      });
+    }, 3900);
+  };
+
   // ── потребление шагов движка ──────────────────────────
   const applyStep = (step: Step): void => {
     const s = st.current;
@@ -383,22 +732,28 @@ export default function MatchGame({
       return;
     }
     if (step.t === "destroy") {
-      const dieMap = new Map<number, Pop>();
+      const spawnKeys = new Set(step.spawns.map((sp) => sp.r * COLS + sp.c));
       step.pops.forEach((p) => {
-        const gp = s.engine.grid[p.r][p.c];
-        if (gp) {
-          dieMap.set(gp.id, p);
-          burst(p.r, p.c, GEM_COLORS[p.color]?.base ?? "#ffffff", p.kind === "normal" ? 8 : 14, p.kind === "normal" ? 3 : 4.2);
-        }
-      });
-      step.spawns.forEach((sp) => {
-        const gp = s.engine.grid[sp.r][sp.c];
-        if (gp) dieMap.delete(gp.id);
+        if (spawnKeys.has(p.r * COLS + p.c)) return; // клетка спавна не разрушается
+        burst(p.r, p.c, GEM_COLORS[p.color]?.base ?? "#ffffff", p.kind === "normal" ? 8 : 14, p.kind === "normal" ? 3 : 4.2);
       });
 
       // очки
       s.score += step.score;
+      s.levelScore += step.score;
       setScoreUi(s.score);
+
+      // цель взята — прогресс сбрасывается, требуемые очки растут, играем дальше
+      while (!run.tutorial && s.levelScore >= s.target) {
+        s.levelScore -= s.target;
+        s.level += 1;
+        s.target = Math.max(500, Math.round((s.target * 1.4) / 50) * 50);
+        s.targetHit = true;
+        sfx.goal();
+        addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2) - 1, "ЦЕЛЬ ВЗЯТА!", "#3ce06c", Math.round(s.cell * 0.5), true);
+        addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2), `УРОВЕНЬ ${s.level} · НОВАЯ ЦЕЛЬ ${s.target.toLocaleString("ru-RU")}`, "#8b97c9", Math.round(s.cell * 0.3), true);
+        for (let i = 0; i < 5; i++) burst(Math.random() * ROWS, Math.random() * COLS, "#3ce06c", 12, 4);
+      }
       if (step.combo >= 2) {
         sfx.combo(step.combo);
         addFloat(step.pops[0]?.r ?? 4, step.pops[0]?.c ?? 4, `КОМБО ×${step.combo}`, "#ff5ed2", Math.round(s.cell * 0.42), true);
@@ -475,6 +830,13 @@ export default function MatchGame({
         }
       }
 
+      // обучение: запоминаем, где родилась звезда
+      if (run.tutorial) {
+        step.spawns.forEach((sp) => {
+          if (sp.kind === "star") s.tutStar = { r: sp.r, c: sp.c };
+        });
+      }
+
       // экзотика: копим события хода
       step.events.forEach((e) => s.swapEvents.push(e));
       s.swapMaxDestroy = Math.max(s.swapMaxDestroy, step.pops.length);
@@ -543,8 +905,24 @@ export default function MatchGame({
   // ── ввод ───────────────────────────────────────────────
   const trySwap = (a: Cell, b: Cell): void => {
     const s = st.current;
-    if (s.anim || s.queue.length || s.finished || s.movesLeft <= 0 || paused || result) return;
+    if (s.anim || s.queue.length || s.finished || s.movesLeft <= 0 || paused || result || s.glitch) return;
     if (Math.abs(a.r - b.r) + Math.abs(a.c - b.c) !== 1) return;
+
+    // обучение: разрешены только свапы из сценария
+    if (run.tutorial) {
+      if (s.tutStage < 3) {
+        const [p, q] = TUT_PAIRS[s.tutStage];
+        const ok = (a.r === p.r && a.c === p.c && b.r === q.r && b.c === q.c) || (a.r === q.r && a.c === q.c && b.r === p.r && b.c === p.c);
+        if (!ok) {
+          hint("СЛЕДУЙ УКАЗКЕ ИНСТРУКТОРА!");
+          return;
+        }
+      } else if (!s.tutStar || !((a.r === s.tutStar.r && a.c === s.tutStar.c) || (b.r === s.tutStar.r && b.c === s.tutStar.c))) {
+        hint("СВАПНИ ЗВЕЗДУ С СОСЕДНЕЙ ФИГУРОЙ!");
+        return;
+      }
+    }
+
     const { steps, valid } = s.engine.trySwap(a, b);
     sfx.unlock();
     if (steps.length) {
@@ -556,6 +934,11 @@ export default function MatchGame({
         s.movesLeft -= 1;
         setMovesUi(s.movesLeft);
         sfx.swap();
+        // каждый ход игрока перезаряжает способности
+        (Object.keys(s.cds) as AbilityId[]).forEach((id) => {
+          s.cds[id] = Math.max(0, s.cds[id] - 1);
+        });
+        bumpCds();
       } else {
         sfx.bad();
       }
@@ -582,6 +965,10 @@ export default function MatchGame({
     if (!cell) return;
     const s = st.current;
     if (s.anim || s.queue.length) return;
+    if (s.tool) {
+      useAbilityOn(cell);
+      return;
+    }
     if (s.selected && (s.selected.r !== cell.r || s.selected.c !== cell.c)) {
       const dist = Math.abs(s.selected.r - cell.r) + Math.abs(s.selected.c - cell.c);
       if (dist === 1) {
@@ -621,6 +1008,10 @@ export default function MatchGame({
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === "Escape") {
         e.preventDefault();
+        if (st.current.tool) {
+          setTool(null);
+          return;
+        }
         if (!result) setPaused((p) => !p);
         return;
       }
@@ -713,20 +1104,12 @@ export default function MatchGame({
             s.lastInputWasSwap = false;
             evalSwapEvents();
 
-            // цель взята — празднуем один раз, но заход НЕ обрывается:
-            // играем дальше, пока не кончатся ходы, и копим очки/монеты.
-            if (!s.targetHit && s.score >= run.target) {
-              s.targetHit = true;
-              sfx.goal();
-              addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2) - 1, "ЦЕЛЬ ВЗЯТА!", "#3ce06c", Math.round(s.cell * 0.5), true);
-              addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2), "играем дальше", "#8b97c9", Math.round(s.cell * 0.3), true);
-              for (let i = 0; i < 4; i++) burst(Math.random() * ROWS, Math.random() * COLS, "#3ce06c", 12, 4);
-            }
-
-            if (!s.engine.hasMoves() && !s.finished) {
+            if (run.tutorial) {
+              advanceTutorial();
+            } else if (!s.engine.hasMoves() && !s.finished) {
               s.queue.push(s.engine.shuffleBoard());
             } else if (s.movesLeft <= 0 && !s.finished) {
-              endRun(s.score >= run.target);
+              endRun(s.targetHit);
             }
           }
         }
@@ -758,6 +1141,10 @@ export default function MatchGame({
       if (s.shake > 0.2) {
         ctx.translate((Math.random() - 0.5) * s.shake, (Math.random() - 0.5) * s.shake);
       }
+      // всё содержимое доски не выходит за её пределы
+      ctx.beginPath();
+      ctx.rect(-8, -8, s.W + 16, s.H + 16);
+      ctx.clip();
 
       // фон поля
       const bgGrad = ctx.createLinearGradient(0, 0, 0, s.H);
@@ -834,8 +1221,10 @@ export default function MatchGame({
             posMap.set(p.id, { x: c * s.cell + s.cell / 2, y: r * s.cell + s.cell / 2 });
           })
         );
-        // умирающие — гаснут
+        // умирающие — гаснут (кроме клеток спавна: там фигура превращается в спец-фигуру,
+        // а не умирает — без этого фильтра была двойная отрисовка и «мерцание»)
         anim.pops.forEach((p) => {
+          if (spawnKeys.has(p.r * COLS + p.c)) return;
           dieMap.set(p.r * COLS + p.c, { p, k: easeOutQuad(t) });
         });
         // новые спец-фигуры (из уже обновлённой сетки) — влетают с масштабом
@@ -942,6 +1331,35 @@ export default function MatchGame({
         }
       }
 
+      // указки обучения
+      if (run.tutorial && !s.glitch && !s.finished) {
+        const pulse = 0.5 + 0.5 * Math.sin(now * 0.008);
+        const targets: Cell[] = s.tutStage < 3 ? [TUT_PAIRS[s.tutStage][0], TUT_PAIRS[s.tutStage][1]] : s.tutStar ? [s.tutStar] : [];
+        targets.forEach((t, i) => {
+          ctx.save();
+          ctx.strokeStyle = i === 0 ? "#3ce06c" : "#ffe600";
+          ctx.globalAlpha = 0.45 + 0.55 * pulse;
+          ctx.lineWidth = 3.5;
+          roundedRectPath(ctx, t.c * s.cell + 2, t.r * s.cell + 2, s.cell - 4, s.cell - 4, 10);
+          ctx.stroke();
+          ctx.restore();
+        });
+        if (targets.length === 2) {
+          const a = cellCenter(targets[0].r, targets[0].c);
+          const b = cellCenter(targets[1].r, targets[1].c);
+          ctx.save();
+          ctx.strokeStyle = "#3ce06c";
+          ctx.globalAlpha = 0.4 + 0.5 * pulse;
+          ctx.lineWidth = 3;
+          ctx.setLineDash([7, 6]);
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
       // лучи молний
       s.bolts.forEach((b) => {
         const t = clamp((now - b.t0) / b.dur, 0, 1);
@@ -1042,8 +1460,11 @@ export default function MatchGame({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paused, result, run.target]);
 
-  const targetPct = clamp((scoreUi / run.target) * 100, 0, 100);
+  const curLevel = st.current.level;
+  const curTarget = st.current.target;
+  const targetPct = clamp((st.current.levelScore / curTarget) * 100, 0, 100);
   const nextIntervalIn = SCORE_INTERVAL - (scoreUi % SCORE_INTERVAL);
+  const ownedAbilities = ABILITY_LIST.filter((a) => st.current.lvls[a.id] > 0);
 
   return (
     <div className="h-[100dvh] flex flex-col relative z-10 select-none">
@@ -1067,19 +1488,25 @@ export default function MatchGame({
             <div className="font-disp text-xl sm:text-2xl tabnum text-snow">{scoreUi.toLocaleString("ru-RU")}</div>
           </div>
           <div className="w-24 sm:w-36">
-            <div className="flex justify-between font-body text-[10px] text-dim mb-1">
-              <span>цель</span>
-              <span className="tabnum">{run.target.toLocaleString("ru-RU")}</span>
-            </div>
-            <div className="h-2.5 cut-sm bg-panel border border-line overflow-hidden">
-              <div
-                className="h-full transition-[width] duration-300"
-                style={{
-                  width: `${targetPct}%`,
-                  background: "linear-gradient(90deg, #3fa9ff, #3ce06c)",
-                }}
-              />
-            </div>
+            {run.tutorial ? (
+              <div className="font-disp text-xs text-grn tracking-widest py-2">ОБУЧЕНИЕ</div>
+            ) : (
+              <>
+                <div className="flex justify-between font-body text-[10px] text-dim mb-1">
+                  <span>цель · ур. {curLevel}</span>
+                  <span className="tabnum">{curTarget.toLocaleString("ru-RU")}</span>
+                </div>
+                <div className="h-2.5 cut-sm bg-panel border border-line overflow-hidden">
+                  <div
+                    className="h-full transition-[width] duration-300"
+                    style={{
+                      width: `${targetPct}%`,
+                      background: "linear-gradient(90deg, #3fa9ff, #3ce06c)",
+                    }}
+                  />
+                </div>
+              </>
+            )}
           </div>
           <div className="text-center leading-none">
             <div className="font-disp text-[10px] text-volt tracking-widest flex items-center justify-center gap-1">
@@ -1249,24 +1676,43 @@ export default function MatchGame({
           </div>
         </div>
 
-        {/* правая панель: арсенал */}
-        <aside className="hidden lg:flex flex-col gap-3 w-56 shrink-0">
-          <div className="panel-frame cut flex-1 min-h-0">
-            <div className="panel-in cut px-3 py-3 h-full overflow-auto">
-              <div className="font-disp text-[11px] tracking-widest text-cy mb-2">АРСЕНАЛ</div>
-              <ul className="space-y-2.5 text-[11px] font-body text-dim leading-snug">
-                <ArsenalRow kind="lineH" label="4 в ряд — молния бьёт весь ряд" />
-                <ArsenalRow kind="lineV" label="4 в столбец — бьёт колонку" />
-                <ArsenalRow kind="cross" label="T/L-форма — двойная молния" />
-                <ArsenalRow kind="star" label="5 в ряд — звезда: свап с фигурой стирает её цвет" />
-              </ul>
-              <div className="mt-3 pt-2 border-t border-line text-[10px] text-dim font-body space-y-1">
-                <p>Молнии активируются в комбо и по цепочке. Свап двух молний — ручной подрыв.</p>
-                <p className="text-mag">Две звезды стирают всё поле.</p>
+        {/* правая панель: способности */}
+        {!run.tutorial && ownedAbilities.length > 0 && (
+          <aside className="hidden lg:flex flex-col gap-2.5 w-52 shrink-0">
+            <div className="font-disp text-[11px] tracking-widest text-cy px-1">УСИЛИТЕЛИ</div>
+            {ownedAbilities.map((a) => (
+              <AbilityTile
+                key={a.id}
+                meta={a}
+                lvl={st.current.lvls[a.id]}
+                cd={cdsUi[a.id]}
+                active={toolUi?.id === a.id}
+                tool={toolUi}
+                shapeUi={st.current.hammerShape}
+                rodDirUi={st.current.rodDir}
+                onActivate={() => activateAbility(a.id)}
+                onShape={(sh) => {
+                  st.current.hammerShape = sh;
+                  setShapeUi(sh);
+                  sfx.click();
+                }}
+                onRodDir={(d) => {
+                  st.current.rodDir = d;
+                  setRodDirUi(d);
+                  sfx.click();
+                }}
+                onRodMode={(m) => setTool({ id: "rod", mode: m })}
+                onPaintColor={(c) => setTool({ id: "paint", color: c })}
+                onCancel={() => setTool(null)}
+              />
+            ))}
+            <div className="panel-frame cut-sm">
+              <div className="panel-in cut-sm px-3 py-2 text-[10px] font-body text-dim leading-snug">
+                Усилители не тратят ход, но уходят в перезарядку в ходах. Каждый твой свап заряжает их на 1.
               </div>
             </div>
-          </div>
-        </aside>
+          </aside>
+        )}
       </div>
 
       {/* мобильный блок заданий */}
@@ -1295,6 +1741,75 @@ export default function MatchGame({
           ))}
         </div>
       </div>
+
+      {/* мобильная полоса способностей */}
+      {!run.tutorial && ownedAbilities.length > 0 && (
+        <div className="lg:hidden px-3 pb-3 shrink-0 flex gap-2 overflow-x-auto">
+          {ownedAbilities.map((a) => {
+            const cd = cdsUi[a.id];
+            const active = toolUi?.id === a.id;
+            return (
+              <button
+                key={a.id}
+                onClick={() => activateAbility(a.id)}
+                className={`panel-frame cut-sm shrink-0 ${active ? "outline outline-2 outline-volt" : ""}`}
+              >
+                <span className="panel-in cut-sm px-3 py-2 flex items-center gap-2">
+                  <span className={active ? "text-volt" : "text-cy"}>
+                    <AbilityIcon id={a.id} className="w-5 h-5" />
+                  </span>
+                  <span className="font-disp text-[10px] text-snow">{a.name}</span>
+                  {cd > 0 && <span className="font-disp text-[11px] text-red2 tabnum">{cd}</span>}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* оверлей обучения */}
+      {run.tutorial && glitchPhase < 0 && (
+        <div className="absolute bottom-4 left-4 z-20 max-w-[340px] rise-in" key={tutStageUi}>
+          <div className="panel-frame cut">
+            <div className="panel-in cut px-4 py-3">
+              <div className="flex items-center gap-2 mb-1.5">
+                <span className="w-2 h-2 bg-grn low-pulse rounded-full" />
+                <span className="font-disp text-[10px] tracking-[0.25em] text-grn">ИНСТРУКТОР «ГРОМ»</span>
+                <span className="ml-auto font-body text-[10px] text-dim tabnum">{tutStageUi + 1}/4</span>
+              </div>
+              <p className="font-body text-xs text-snow leading-snug">
+                {tutStageUi === 0 && "Здравия желаю, боец! Это тренировочный заход №0. Потяни фигуру в сторону — собери три в ряд. Следуй зелёной указке."}
+                {tutStageUi === 1 && "Неплохо! Четыре в ряд куют МОЛНИЮ. Попав в комбо, она сносит целый ряд или колонку. Выкуй молнию по указке."}
+                {tutStageUi === 2 && "Пять в ряд — это ЗВЕЗДА. самая грозная фигура. Добудь её по указке."}
+                {tutStageUi === 3 && "Теперь свапни звезду с любой соседней фигурой — она сотрёт весь её цвет. Жми!"}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* глитч: компрометация обучения */}
+      {glitchPhase >= 0 && (
+        <div className="absolute inset-0 z-30 flex items-center justify-center overflow-hidden">
+          <div className="absolute inset-0 bg-[rgba(4,7,16,0.9)] glitch-bg" />
+          <div className="relative text-center px-6">
+            {glitchPhase === 0 && (
+              <p className="font-body text-sm text-grn glitch-text">ИНСТРУКТОР «ГРОМ»: Отлично, боец. Ты готов. Теперь главное прави—</p>
+            )}
+            {glitchPhase >= 1 && (
+              <p className="font-disp text-3xl sm:text-5xl text-red2 glitch-text tracking-wider">▓▓ ПЕРЕХВАТ СИГНАЛА ▓▓</p>
+            )}
+            {glitchPhase >= 2 && (
+              <p className="mt-4 font-body text-xs text-dim glitch-text">
+                ОШИБКА ЦЕЛОСТНОСТИ 0xГР0М · канал инструктора разорван · кто-то очень не хочет, чтобы ты учился…
+              </p>
+            )}
+            {glitchPhase >= 3 && (
+              <p className="mt-6 font-disp text-lg text-snow tracking-widest">СОЕДИНЕНИЕ ВОССТАНОВЛЕНО. ПРОДОЛЖАЙ.</p>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* промо-тост */}
       {promoToast && !result && (
@@ -1522,6 +2037,163 @@ function ArsenalRow({ kind, label }: { kind: Kind; label: string }) {
       </svg>
       <span>{label}</span>
     </li>
+  );
+}
+
+// ── панель способностей ─────────────────────────────────
+export function AbilityIcon({ id, className = "w-5 h-5" }: { id: AbilityId; className?: string }) {
+  if (id === "hammer")
+    return (
+      <svg viewBox="0 0 24 24" className={className} aria-hidden>
+        <path d="M3 21l6.5-6.5M8 8l4-4 8 8-4 4-8-8zm8.5 1.5l4 4" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+        <path d="M12 4l8 8" fill="none" stroke="currentColor" strokeWidth="1" strokeLinecap="round" opacity="0.5" />
+      </svg>
+    );
+  if (id === "rod")
+    return (
+      <svg viewBox="0 0 24 24" className={className} aria-hidden>
+        <path d="M12 2v4M12 18v4M2 12h4M18 12h4" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+        <polygon points="13,6 8,13 11.4,13 10.6,18 15.6,11 12.2,11" fill="currentColor" />
+      </svg>
+    );
+  if (id === "paint")
+    return (
+      <svg viewBox="0 0 24 24" className={className} aria-hidden>
+        <path d="M12 3a9 9 0 1 0 0 18c1.3 0 2-.8 2-1.8 0-.7-.4-1.2-.4-1.9 0-.9.7-1.6 1.7-1.6H17a4 4 0 0 0 4-4c0-4.8-4-8.7-9-8.7z" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />
+        <circle cx="8" cy="10" r="1.4" fill="currentColor" />
+        <circle cx="12" cy="7.5" r="1.4" fill="currentColor" />
+        <circle cx="16" cy="10" r="1.4" fill="currentColor" />
+      </svg>
+    );
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden>
+      <rect x="3" y="3" width="12" height="12" rx="3" fill="none" stroke="currentColor" strokeWidth="2" />
+      <rect x="9" y="9" width="12" height="12" rx="3" fill="none" stroke="currentColor" strokeWidth="2" opacity="0.6" />
+    </svg>
+  );
+}
+
+interface TileProps {
+  meta: { id: AbilityId; name: string; hint: string };
+  lvl: number;
+  cd: number;
+  active: boolean;
+  tool: ToolState;
+  shapeUi: HammerShape;
+  rodDirUi: "h" | "v";
+  onActivate: () => void;
+  onShape: (s: HammerShape) => void;
+  onRodDir: (d: "h" | "v") => void;
+  onRodMode: (m: RodMode) => void;
+  onPaintColor: (c: number) => void;
+  onCancel: () => void;
+}
+
+function AbilityTile(p: TileProps) {
+  const onCooldown = p.cd > 0;
+  return (
+    <div className={`panel-frame cut-sm ${p.active ? "outline outline-2 outline-volt" : ""}`}>
+      <div className="panel-in cut-sm px-2.5 py-2">
+        <button
+          onClick={p.onActivate}
+          className={`w-full flex items-center gap-2.5 ${onCooldown ? "opacity-45" : "hover:brightness-125"} transition`}
+          title={p.meta.hint}
+        >
+          <span className={p.active ? "text-volt" : "text-cy"}>
+            <AbilityIcon id={p.meta.id} className="w-6 h-6" />
+          </span>
+          <span className="flex-1 text-left">
+            <span className="font-disp text-[11px] text-snow tracking-wide block leading-none">{p.meta.name}</span>
+            <span className="flex gap-1 mt-1">
+              {[0, 1, 2].map((i) => (
+                <span key={i} className={`w-2 h-2 cut-sm ${i < p.lvl ? "bg-volt" : "bg-line"}`} />
+              ))}
+            </span>
+          </span>
+          {onCooldown && (
+            <span className="font-disp text-sm text-red2 tabnum leading-none">
+              {p.cd}
+              <span className="block text-[8px] text-dim">ходов</span>
+            </span>
+          )}
+        </button>
+
+        {p.active && !onCooldown && (
+          <div className="mt-2 pt-2 border-t border-line space-y-1.5">
+            {p.meta.id === "hammer" && p.lvl >= 3 && (
+              <div className="flex gap-1">
+                {(["single", "cross", "box"] as HammerShape[]).map((sh) => (
+                  <button
+                    key={sh}
+                    onClick={() => p.onShape(sh)}
+                    className={`flex-1 font-disp text-[11px] py-1 cut-sm ${p.shapeUi === sh ? "btn-arcade" : "btn-ghost"}`}
+                  >
+                    {sh === "single" ? "ТОЧКА" : sh === "cross" ? "КРЕСТ" : "3×3"}
+                  </button>
+                ))}
+              </div>
+            )}
+            {p.meta.id === "rod" && (
+              <>
+                <div className="flex gap-1">
+                  <button
+                    onClick={() => p.onRodDir("h")}
+                    className={`flex-1 font-disp text-[11px] py-1 cut-sm ${p.rodDirUi === "h" ? "btn-arcade" : "btn-ghost"}`}
+                  >
+                    ГОРИЗ.
+                  </button>
+                  <button
+                    onClick={() => p.onRodDir("v")}
+                    className={`flex-1 font-disp text-[11px] py-1 cut-sm ${p.rodDirUi === "v" ? "btn-arcade" : "btn-ghost"}`}
+                  >
+                    ВЕРТ.
+                  </button>
+                </div>
+                {p.lvl >= 2 && (
+                  <div className="flex gap-1">
+                    <button
+                      onClick={() => p.onRodMode("charge")}
+                      className={`flex-1 font-disp text-[10px] py-1 cut-sm ${p.tool?.id === "rod" && p.tool.mode === "charge" ? "btn-cy" : "btn-ghost"}`}
+                    >
+                      КОВАТЬ
+                    </button>
+                    <button
+                      onClick={() => p.onRodMode("fire")}
+                      className={`flex-1 font-disp text-[10px] py-1 cut-sm ${p.tool?.id === "rod" && p.tool.mode === "fire" ? "btn-cy" : "btn-ghost"}`}
+                    >
+                      ЖАХНУТЬ
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+            {p.meta.id === "paint" && (
+              <div className="flex gap-1.5 justify-center py-0.5">
+                {GEM_COLORS.map((g, i) => (
+                  <button
+                    key={i}
+                    aria-label={`цвет ${i}`}
+                    onClick={() => p.onPaintColor(i)}
+                    className={`w-6 h-6 cut-sm border-2 transition ${
+                      p.tool?.id === "paint" && p.tool.color === i ? "border-snow scale-110" : "border-transparent"
+                    }`}
+                    style={{ background: g.base }}
+                  />
+                ))}
+              </div>
+            )}
+            {p.meta.id === "clone" && (
+              <div className="font-body text-[10px] text-cy leading-tight">
+                {p.tool?.id === "clone" && p.tool.src ? "Теперь клетка-цель вплотную" : "Кликни фигуру-оригинал"}
+              </div>
+            )}
+            <button onClick={p.onCancel} className="w-full font-body text-[10px] text-dim hover:text-snow">
+              отмена (Esc)
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
 
