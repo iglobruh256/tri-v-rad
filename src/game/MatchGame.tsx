@@ -137,6 +137,7 @@ export interface RunEnd {
   quests: Quest[];
   questsDone: number;
   exotics: ExoticEntry[];
+  tutorial?: boolean;
 }
 
 export interface AbilityLevels {
@@ -413,6 +414,7 @@ export default function MatchGame({
       quests: s.quests.map((q) => ({ ...q })),
       questsDone: s.questsDone,
       exotics: [...s.exoticsRun],
+      tutorial: !!run.tutorial,
     };
     setTimeout(() => setResult(s.pendingResult), 950);
   };
@@ -659,9 +661,9 @@ export default function MatchGame({
 
   // ── обучение (нулевой заход) ──────────────────────────
   const TUT_PAIRS: [Cell, Cell][] = [
-    [{ r: 5, c: 3 }, { r: 5, c: 4 }],
-    [{ r: 8, c: 3 }, { r: 7, c: 3 }],
-    [{ r: 2, c: 3 }, { r: 1, c: 3 }],
+    [{ r: 2, c: 3 }, { r: 2, c: 4 }], // A: три в ряд (верх)
+    [{ r: 5, c: 4 }, { r: 4, c: 4 }], // B: четыре в ряд → молния (середина)
+    [{ r: 8, c: 3 }, { r: 7, c: 3 }], // C: пять в ряд → звезда (низ)
   ];
 
   const advanceTutorial = (): void => {
@@ -705,6 +707,7 @@ export default function MatchGame({
         quests: s.quests.map((q) => ({ ...q })),
         questsDone: s.questsDone,
         exotics: [...s.exoticsRun],
+        tutorial: true,
       });
     }, 3900);
   };

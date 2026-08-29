@@ -6,6 +6,7 @@ import {
   ABILITY_IDS,
   ABILITY_MAX_LVL,
   MAX_MAGNET_LVL,
+  type AbilityId,
   MAX_MOVES_LVL,
   MAX_QUESTS_LVL,
   PROMO_CODE,
@@ -47,6 +48,13 @@ export default function App() {
   const startRun = (): void => {
     sfx.unlock();
     sfx.click();
+    if (!save.tutorialDone) {
+      // нулевой заход: обучение со скомпрометированным финалом
+      setRun({ num: 0, moves: 99, target: targetFor(1), bonusMoves: 0, tutorial: true });
+      setRunKey((k) => k + 1);
+      setScreen("game");
+      return;
+    }
     const bonus = save.pendingPromoMoves;
     const num = save.runs + 1;
     const moves = baseMovesFor(save.upMoves) + bonus;
@@ -57,6 +65,20 @@ export default function App() {
   };
 
   const onFinish = (r: RunEnd): void => {
+    if (r.tutorial) {
+      // обучение: не считаем полноценным заходом, просто отмечаем прохождение
+      update({
+        ...save,
+        coins: save.coins + r.coins,
+        tutorialDone: true,
+        quests: ensureQuests(r.quests, maxQuests(save.upQuests), r.questsDone),
+        questsDone: r.questsDone,
+        exotics: [...[...r.exotics].reverse(), ...save.exotics].slice(0, 50),
+      });
+      setRun(null);
+      setScreen("menu");
+      return;
+    }
     update({
       ...save,
       coins: save.coins + r.coins,
@@ -70,6 +92,9 @@ export default function App() {
     setRun(null);
     setScreen("menu");
   };
+
+  const abilityLvlOf = (s: SaveData, id: AbilityId): number =>
+    id === "hammer" ? s.upHammer : id === "rod" ? s.upRod : id === "paint" ? s.upPaint : s.upClone;
 
   const toggleMute = (): void => {
     const m = !muted;
@@ -120,6 +145,16 @@ export default function App() {
               } else sfx.bad();
             }
           }}
+          onBuyAbility={(id) => {
+            sfx.unlock();
+            const lvl = abilityLvlOf(save, id);
+            const cost = abilityCost(id, lvl);
+            if (lvl < ABILITY_MAX_LVL && save.coins >= cost) {
+              sfx.levelup();
+              const key = ({ hammer: "upHammer", rod: "upRod", paint: "upPaint", clone: "upClone" } as const)[id];
+              update({ ...save, coins: save.coins - cost, [key]: lvl + 1 });
+            } else sfx.bad();
+          }}
         />
       )}
 
@@ -130,6 +165,12 @@ export default function App() {
           quests={save.quests}
           questsDone={save.questsDone}
           coinMultiplier={coinMult(save.upMagnet)}
+          abilityLevels={{
+            hammer: save.upHammer,
+            rod: save.upRod,
+            paint: save.upPaint,
+            clone: save.upClone,
+          }}
           muted={muted}
           onToggleMute={toggleMute}
           onOpenSettings={() => setSettingsOpen(true)}
@@ -176,6 +217,33 @@ export default function App() {
   );
 }
 
+const ABILITY_SHOP: { id: AbilityId; name: string; text: string; lvl: (s: SaveData) => number }[] = [
+  {
+    id: "hammer",
+    name: "МОЛОТ",
+    text: "Ломает фигуры. Ур.1 — одна клетка, ур.2 — крестом, ур.3 — выбор: точка / крест / 3×3.",
+    lvl: (s) => s.upHammer,
+  },
+  {
+    id: "rod",
+    name: "ЖЕЗЛ",
+    text: "Кует молнии. Ур.2 — двойная зарядка и режим «жахнуть», ур.3 — будит звезду и стирает всё поле.",
+    lvl: (s) => s.upRod,
+  },
+  {
+    id: "paint",
+    name: "КРАСКИ",
+    text: "Перекрашивает фигуру в выбранный цвет. Ур.2 — двойной мазок, ур.3 — звезда стирает всё поле.",
+    lvl: (s) => s.upPaint,
+  },
+  {
+    id: "clone",
+    name: "ДВОЙНИК",
+    text: "Копирует фигуру в соседние клетки. Чем выше уровень — тем шире зона копирования.",
+    lvl: (s) => s.upClone,
+  },
+];
+
 // ── меню ────────────────────────────────────────────────
 function Menu({
   save,
@@ -184,6 +252,7 @@ function Menu({
   onToggleMute,
   onSettings,
   onBuy,
+  onBuyAbility,
 }: {
   save: SaveData;
   muted: boolean;
@@ -191,6 +260,7 @@ function Menu({
   onToggleMute: () => void;
   onSettings: () => void;
   onBuy: (kind: "moves" | "magnet" | "quests") => void;
+  onBuyAbility: (id: AbilityId) => void;
 }) {
   const baseMoves = baseMovesFor(save.upMoves);
   const nextRun = save.runs + 1;
@@ -243,9 +313,16 @@ function Menu({
           <div className="panel-frame cut">
             <div className="panel-in cut px-5 py-5">
               <div className="flex items-baseline justify-between mb-3">
-                <div className="font-disp text-xs tracking-[0.25em] text-cy">СЛЕДУЮЩИЙ ЗАХОД</div>
-                <div className="font-disp text-dim text-sm tabnum">№{nextRun}</div>
+                <div className={`font-disp text-xs tracking-[0.25em] ${save.tutorialDone ? "text-cy" : "text-grn"}`}>
+                  {save.tutorialDone ? "СЛЕДУЮЩИЙ ЗАХОД" : "ОБУЧАЮЩИЙ ЗАХОД"}
+                </div>
+                <div className="font-disp text-dim text-sm tabnum">{save.tutorialDone ? `№${nextRun}` : "№0"}</div>
               </div>
+              {!save.tutorialDone && (
+                <p className="font-body text-[11px] text-grn/90 mb-3 leading-snug">
+                  Инструктор «Гром» покажет основы. Займёт пару минут — а дальше всё по-настоящему.
+                </p>
+              )}
               <div className="grid grid-cols-2 gap-3 mb-4">
                 <div>
                   <div className="font-body text-[10px] text-dim tracking-wider mb-0.5">ХОДОВ</div>
@@ -307,7 +384,7 @@ function Menu({
 
               <button onClick={onPlay} className="btn-arcade cut w-full py-4 text-lg sm:text-xl flex items-center justify-center gap-2">
                 <BoltIcon className="w-5 h-5" />
-                ИГРАТЬ
+                {save.tutorialDone ? "ИГРАТЬ" : "НАЧАТЬ ОБУЧЕНИЕ"}
               </button>
               {save.pendingPromoMoves > 0 && (
                 <p className="mt-2 text-center font-disp text-[11px] text-grn tracking-wide">
@@ -420,6 +497,46 @@ function Menu({
               <p className="mt-3 text-[10px] text-dim font-body">
                 Монеты капают за каждые 500 очков, за ковку молний (двойная — ×2) и звёзд, за задания и экзотические ситуации.
               </p>
+            </div>
+          </div>
+
+          {/* усилители */}
+          <div className="panel-frame cut">
+            <div className="panel-in cut px-5 py-5">
+              <div className="flex items-baseline justify-between mb-3">
+                <div className="font-disp text-xs tracking-[0.25em] text-mag">АРСЕНАЛ УСИЛИТЕЛЕЙ</div>
+                <div className="font-body text-[11px] text-dim">покупаются монетами, КД в ходах</div>
+              </div>
+              <div className="grid sm:grid-cols-2 gap-3">
+                {ABILITY_SHOP.map((a) => {
+                  const lvl = a.lvl(save);
+                  const cost = abilityCost(a.id, lvl);
+                  const maxed = lvl >= ABILITY_MAX_LVL;
+                  const afford = save.coins >= cost;
+                  return (
+                    <div key={a.id} className="p-3.5 bg-panel border border-line cut-sm flex flex-col">
+                      <div className="flex items-center gap-2 mb-1.5">
+                        <span className="text-volt">
+                          <AbilityIcon id={a.id} className="w-6 h-6" />
+                        </span>
+                        <div className="font-disp text-sm text-snow">{a.name}</div>
+                      </div>
+                      <p className="font-body text-[11px] text-dim leading-snug mb-2 min-h-[42px]">{a.text}</p>
+                      <LevelPips lvl={lvl} max={ABILITY_MAX_LVL} color="#ff5ed2" />
+                      <button
+                        onClick={() => onBuyAbility(a.id)}
+                        disabled={maxed || !afford}
+                        className={`mt-3 cut-sm px-3 py-2.5 font-disp text-sm flex items-center justify-center gap-2 ${
+                          !maxed && afford ? "btn-arcade" : "bg-panel2 border border-line text-dim cursor-not-allowed"
+                        }`}
+                      >
+                        <CoinIcon className="w-4 h-4" />
+                        {maxed ? "МАКС" : lvl === 0 ? `КУПИТЬ · ${cost.toLocaleString("ru-RU")}` : cost.toLocaleString("ru-RU")}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </div>
 
