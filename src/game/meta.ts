@@ -102,7 +102,8 @@ export function makeQuest(tier: number, usedColors: number[] = []): Quest {
   return { id: QUEST_ID++ + (Date.now() % 100000), color, goal: questGoal(tier), progress: 0, tier };
 }
 
-export const baseMovesFor = (upMoves: number): number => Math.min(14 + upMoves * 2, 40);
+// лимита на ходы нет — качай сколько влезет (цена растёт экспоненциально)
+export const baseMovesFor = (upMoves: number): number => 14 + upMoves * 2;
 export const coinMult = (upMagnet: number): number => 1 + upMagnet * 0.1;
 export const maxQuests = (upQuests: number): number => Math.min(1 + upQuests, NCOLORS);
 
@@ -110,7 +111,7 @@ export const movesUpgradeCost = (lvl: number): number => Math.round((150 * Math.
 export const magnetUpgradeCost = (lvl: number): number => Math.round((250 * Math.pow(1.8, lvl)) / 10) * 10;
 export const questUpgradeCost = (lvl: number): number => Math.round((200 * Math.pow(1.75, lvl)) / 10) * 10;
 
-export const MAX_MOVES_LVL = 13; // 14 + 26 = 40 базовых ходов
+export const MAX_MOVES_LVL = 100; // формальный предел, на практике упрётся в монеты
 export const MAX_MAGNET_LVL = 10;
 export const MAX_QUESTS_LVL = NCOLORS - 1; // до 6 одновременных заданий
 

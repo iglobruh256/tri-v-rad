@@ -90,6 +90,10 @@ function noise(dur = 0.2, vol = 0.16, delay = 0, cutoff = 1400): void {
 export const sfx = {
   unlock(): void {
     ensure();
+    // первый пользовательский жест — запускаем процедурную музыку,
+    // если включена и не перебито пользовательским треком
+    if (proceduralOn) musicEnsureRunning();
+    if (userTrack.active && userTrack.el) void userTrack.el.play().catch(() => undefined);
   },
   isMuted(): boolean {
     return muted;

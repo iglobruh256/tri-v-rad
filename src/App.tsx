@@ -1,7 +1,7 @@
 // Корень приложения: меню (копилка, кузница прокачки, заход), игра, настройки.
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import MatchGame, { AbilityIcon, type RunEnd, type RunInfo } from "./game/MatchGame";
-import { sfx } from "./game/audio";
+import { music, sfx, userTrack } from "./game/audio";
 import {
   ABILITY_IDS,
   ABILITY_MAX_LVL,
@@ -39,6 +39,14 @@ export default function App() {
   const [run, setRun] = useState<RunInfo | null>(null);
   const [runKey, setRunKey] = useState(0);
   const [muted, setMuted] = useState(sfx.isMuted());
+
+  // при старте: подгружаем сохранённый пользовательский трек и настройки музыки
+  useEffect(() => {
+    void userTrack.init();
+    music.setVolume(save.musicVol);
+    music.setProcedural(save.proceduralMusic);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const update = (next: SaveData): void => {
     setSave(next);
@@ -94,7 +102,7 @@ export default function App() {
   };
 
   const abilityLvlOf = (s: SaveData, id: AbilityId): number =>
-    id === "hammer" ? s.upHammer : id === "rod" ? s.upRod : id === "paint" ? s.upPaint : s.upClone;
+    id === "hammer" ? s.upHammer : id === "rod" ? s.upRod : id === "paint" ? s.upPaint : s.upTeleport;
 
   const toggleMute = (): void => {
     const m = !muted;
@@ -151,7 +159,7 @@ export default function App() {
             const cost = abilityCost(id, lvl);
             if (lvl < ABILITY_MAX_LVL && save.coins >= cost) {
               sfx.levelup();
-              const key = ({ hammer: "upHammer", rod: "upRod", paint: "upPaint", clone: "upClone" } as const)[id];
+              const key = ({ hammer: "upHammer", rod: "upRod", paint: "upPaint", teleport: "upTeleport" } as const)[id];
               update({ ...save, coins: save.coins - cost, [key]: lvl + 1 });
             } else sfx.bad();
           }}
@@ -169,8 +177,9 @@ export default function App() {
             hammer: save.upHammer,
             rod: save.upRod,
             paint: save.upPaint,
-            clone: save.upClone,
+            teleport: save.upTeleport,
           }}
+          reducedFx={save.reducedFx}
           muted={muted}
           onToggleMute={toggleMute}
           onOpenSettings={() => setSettingsOpen(true)}
@@ -187,6 +196,30 @@ export default function App() {
           save={save}
           muted={muted}
           onToggleMute={toggleMute}
+          onToggleProcedural={() => {
+            const on = !save.proceduralMusic;
+            update({ ...save, proceduralMusic: on });
+            music.setProcedural(on);
+            if (on) sfx.unlock();
+            sfx.click();
+          }}
+          onMusicVolume={(v) => {
+            update({ ...save, musicVol: v });
+            music.setVolume(v);
+          }}
+          onTrackFile={(f) => {
+            void userTrack.setFile(f).then(() => {
+              music.setProcedural(false);
+              sfx.unlock();
+              sfx.quest();
+            });
+          }}
+          onTrackRemove={() => {
+            void userTrack.remove().then(() => {
+              music.setProcedural(save.proceduralMusic);
+              sfx.click();
+            });
+          }}
           onPromo={(code) => {
             const norm = code.trim().toLowerCase().replace(/["«»']/g, "");
             if (save.promoUsed) return { ok: false, msg: "Промокод уже был активирован" };
@@ -237,10 +270,10 @@ const ABILITY_SHOP: { id: AbilityId; name: string; text: string; lvl: (s: SaveDa
     lvl: (s) => s.upPaint,
   },
   {
-    id: "clone",
-    name: "ДВОЙНИК",
-    text: "Копирует фигуру в соседние клетки. Чем выше уровень — тем шире зона копирования.",
-    lvl: (s) => s.upClone,
+    id: "teleport",
+    name: "ТЕЛЕПОРТ",
+    text: "Меняет местами любые две фигуры на поле — собери комбо из ничего. Чем выше уровень, тем короче перезарядка.",
+    lvl: (s) => s.upTeleport,
   },
 ];
 
@@ -636,6 +669,10 @@ function SettingsOverlay({
   save,
   muted,
   onToggleMute,
+  onToggleProcedural,
+  onMusicVolume,
+  onTrackFile,
+  onTrackRemove,
   onPromo,
   onReset,
   onClose,
@@ -643,6 +680,10 @@ function SettingsOverlay({
   save: SaveData;
   muted: boolean;
   onToggleMute: () => void;
+  onToggleProcedural: () => void;
+  onMusicVolume: (v: number) => void;
+  onTrackFile: (f: File) => void;
+  onTrackRemove: () => void;
   onPromo: (code: string) => { ok: boolean; msg: string };
   onReset: () => void;
   onClose: () => void;
@@ -650,6 +691,7 @@ function SettingsOverlay({
   const [code, setCode] = useState("");
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [armed, setArmed] = useState(false);
+  const [trackName, setTrackName] = useState(userTrack.active ? userTrack.name : "");
 
   return (
     <div className="fixed inset-0 z-30 bg-[rgba(5,8,20,0.86)] flex items-center justify-center p-4">
@@ -674,6 +716,73 @@ function SettingsOverlay({
             >
               {muted ? "ВЫКЛ" : "ВКЛ"}
             </button>
+          </section>
+
+          {/* музыка */}
+          <section className="mb-5 p-3.5 bg-panel border border-line cut-sm">
+            <div className="flex items-center justify-between mb-2.5">
+              <div>
+                <div className="font-disp text-sm text-snow">МУЗЫКА</div>
+                <div className="font-body text-[11px] text-dim">Саундтрек: спокойный слой сменяется глубоким по мере захода</div>
+              </div>
+              <button
+                onClick={onToggleProcedural}
+                className={`cut-sm px-4 py-2 font-disp text-sm ${save.proceduralMusic ? "btn-arcade" : "bg-panel2 border border-line text-dim"}`}
+              >
+                {save.proceduralMusic ? "ВКЛ" : "ВЫКЛ"}
+              </button>
+            </div>
+            <div className="flex items-center gap-3 mb-3">
+              <span className="font-body text-[11px] text-dim shrink-0">ГРОМКОСТЬ</span>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={Math.round(save.musicVol * 100)}
+                onChange={(e) => onMusicVolume(Number(e.target.value) / 100)}
+                className="flex-1 accent-[#ffe600]"
+              />
+              <span className="font-disp text-xs text-snow tabnum w-10 text-right">{Math.round(save.musicVol * 100)}%</span>
+            </div>
+            <div className="pt-2.5 border-t border-line">
+              <div className="font-body text-[11px] text-dim mb-2">
+                Своя музыка: загрузи аудио (mp3, ogg, wav) или видео — возьмём только аудиодорожку. Играет вместо саундтрека, запоминается между заходами.
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="btn-cy cut-sm px-4 py-2 text-sm cursor-pointer">
+                  ВЫБРАТЬ ФАЙЛ
+                  <input
+                    type="file"
+                    accept="audio/*,video/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) {
+                        onTrackFile(f);
+                        setTrackName(f.name);
+                      }
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+                {trackName && (
+                  <>
+                    <span className="font-body text-[11px] text-grn truncate max-w-[180px]" title={trackName}>
+                      ♪ {trackName}
+                    </span>
+                    <button
+                      onClick={() => {
+                        onTrackRemove();
+                        setTrackName("");
+                      }}
+                      className="btn-ghost cut-sm px-3 py-2 text-xs"
+                    >
+                      УБРАТЬ
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
           </section>
 
           {/* промокод */}

@@ -1709,7 +1709,12 @@ export default function MatchGame({
 
         {/* доска + вертикальный прогресс-бар цели */}
         <div className="flex-1 min-w-0 flex items-center justify-center gap-2">
-          <VerticalGoalBar score={scoreUi} target={run.target} done={scoreUi >= run.target} />
+          <VerticalGoalBar
+            score={st.current.levelScore}
+            target={curTarget}
+            level={curLevel}
+            done={curLevel > 1}
+          />
           <div
             ref={boardWrapRef}
             className="relative h-full w-full max-w-full flex items-center justify-center"
@@ -1739,6 +1744,8 @@ export default function MatchGame({
                 meta={a}
                 lvl={st.current.lvls[a.id]}
                 cd={cdsUi[a.id]}
+                uses={usesUi[a.id]}
+                maxUses={usesFor(st.current.lvls[a.id])}
                 active={toolUi?.id === a.id}
                 tool={toolUi}
                 shapeUi={st.current.hammerShape}
@@ -1812,6 +1819,9 @@ export default function MatchGame({
                     <AbilityIcon id={a.id} className="w-5 h-5" />
                   </span>
                   <span className="font-disp text-[10px] text-snow">{a.name}</span>
+                  <span className={`font-disp text-[10px] tabnum ${usesUi[a.id] <= 0 ? "text-red2" : "text-grn"}`}>
+                    ×{usesUi[a.id]}
+                  </span>
                   {cd > 0 && <span className="font-disp text-[11px] text-red2 tabnum">{cd}</span>}
                 </span>
               </button>
@@ -1994,14 +2004,22 @@ function Stat({ label, value, accent, wide }: { label: string; value: string; ac
 }
 
 /** Вертикальный прогресс-бар слева от доски: сколько сейчас / сколько нужно */
-function VerticalGoalBar({ score, target, done }: { score: number; target: number; done: boolean }) {
+function VerticalGoalBar({
+  score,
+  target,
+  level,
+  done,
+}: {
+  score: number;
+  target: number;
+  level: number;
+  done: boolean;
+}) {
   const pct = clamp((score / target) * 100, 0, 100);
   return (
     <div className="hidden sm:flex flex-col items-center gap-1.5 self-stretch py-1" title="Прогресс к цели">
-      <div
-        className={`font-disp text-[10px] tracking-widest ${done ? "text-grn" : "text-cy"}`}
-      >
-        {done ? "ЦЕЛЬ" : "ЦЕЛЬ"}
+      <div className={`font-disp text-[10px] tracking-widest ${done ? "text-grn" : "text-cy"}`}>
+        ЦЕЛЬ · УР.{level}
       </div>
       <div className="relative flex-1 w-4 cut-sm bg-panel border border-line overflow-hidden min-h-[120px]">
         <div
@@ -2014,10 +2032,16 @@ function VerticalGoalBar({ score, target, done }: { score: number; target: numbe
         {/* риска цели — 100% */}
         <div className="absolute top-0 left-0 right-0 h-0.5 bg-volt/80" />
       </div>
-      <div className="font-body text-[9px] text-dim tabnum text-center leading-tight w-12">
+      <div className="font-body text-[9px] text-dim tabnum text-center leading-tight w-14">
         {score.toLocaleString("ru-RU")}
         <br />
         <span className="text-snow/70">/ {target.toLocaleString("ru-RU")}</span>
+        {level > 1 && (
+          <>
+            <br />
+            <span className="text-grn">взято ×{level - 1}</span>
+          </>
+        )}
       </div>
       {done && <div className="font-disp text-[9px] text-grn tracking-widest low-pulse">ВЗЯТА</div>}
     </div>
@@ -2143,6 +2167,8 @@ interface TileProps {
   meta: { id: AbilityId; name: string; hint: string };
   lvl: number;
   cd: number;
+  uses: number;
+  maxUses: number;
   active: boolean;
   tool: ToolState;
   shapeUi: HammerShape;
@@ -2157,12 +2183,14 @@ interface TileProps {
 
 function AbilityTile(p: TileProps) {
   const onCooldown = p.cd > 0;
+  const noUses = p.uses <= 0;
+  const dimmed = onCooldown || noUses;
   return (
     <div className={`panel-frame cut-sm ${p.active ? "outline outline-2 outline-volt" : ""}`}>
       <div className="panel-in cut-sm px-2.5 py-2">
         <button
           onClick={p.onActivate}
-          className={`w-full flex items-center gap-2.5 ${onCooldown ? "opacity-45" : "hover:brightness-125"} transition`}
+          className={`w-full flex items-center gap-2.5 ${dimmed ? "opacity-45" : "hover:brightness-125"} transition`}
           title={p.meta.hint}
         >
           <span className={p.active ? "text-volt" : "text-cy"}>
@@ -2170,18 +2198,29 @@ function AbilityTile(p: TileProps) {
           </span>
           <span className="flex-1 text-left">
             <span className="font-disp text-[11px] text-snow tracking-wide block leading-none">{p.meta.name}</span>
-            <span className="flex gap-1 mt-1">
+            <span className="flex items-center gap-1 mt-1">
               {[0, 1, 2].map((i) => (
                 <span key={i} className={`w-2 h-2 cut-sm ${i < p.lvl ? "bg-volt" : "bg-line"}`} />
               ))}
+              <span
+                className={`ml-1 font-disp text-[10px] tabnum leading-none ${noUses ? "text-red2" : "text-grn"}`}
+                title="Применений в этом заходе"
+              >
+                ×{p.uses}
+              </span>
             </span>
           </span>
-          {onCooldown && (
+          {onCooldown ? (
             <span className="font-disp text-sm text-red2 tabnum leading-none">
               {p.cd}
               <span className="block text-[8px] text-dim">ходов</span>
             </span>
-          )}
+          ) : noUses ? (
+            <span className="font-disp text-[9px] text-red2 leading-tight text-right">
+              нет
+              <span className="block">зарядов</span>
+            </span>
+          ) : null}
         </button>
 
         {p.active && !onCooldown && (
