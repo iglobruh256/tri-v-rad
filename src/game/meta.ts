@@ -1,7 +1,7 @@
 // Мета-прогрессия: монеты, прокачка, способности, задания, промокоды,
 // журнал экзотики и настройки (звук/музыка/эффекты).
 
-import { NCOLORS } from "./core";
+import { NCOLORS, type Kind } from "./core";
 
 // ── экономика ───────────────────────────────────────────
 export const SCORE_INTERVAL = 500; // каждые N очков
@@ -43,6 +43,21 @@ export const PAINT_STAR_SURCHARGE = 8; // работа со звездой до�
 export const PAINT_STAR_WIPE_CD = 20; // L3: покраска звезды = полное стирание
 export const TELEPORT_CD = [5, 6, 7];
 
+// ── карман телепорта ────────────────────────────────────
+// Хранилище фигур: снять с поля / поставить обратно БЕЗ кулдауна,
+// даже пока телепорт перезаряжается. Каждый уровень = +1 слот.
+export interface PocketPiece {
+  color: number;
+  kind: Kind;
+}
+export const MAX_POCKET_LVL = 3;
+export const pocketSlots = (lvl: number): number => lvl;
+export const pocketUpgradeCost = (lvl: number): number => Math.round((250 * Math.pow(1.6, lvl)) / 10) * 10;
+
+// ── реклама (симуляция rewarded-видео) ──────────────────
+export const AD_REWARD = 50;
+export const AD_COOLDOWN_MS = 40000;
+
 // ── типы ────────────────────────────────────────────────
 export interface Quest {
   id: number;
@@ -71,6 +86,8 @@ export interface SaveData {
   upRod: number; // «Электрожезл»
   upPaint: number; // «Краски»
   upTeleport: number; // «Телепорт»
+  upPocket: number; // «Карман телепорта»: уровень = число слотов
+  pocket: PocketPiece[]; // сохранённые фигуры
   quests: Quest[]; // активные задания (1..NCOLORS)
   questsDone: number; // сколько заданий выполнено всего — растит награды
   exotics: ExoticEntry[];
@@ -107,7 +124,8 @@ export const baseMovesFor = (upMoves: number): number => 14 + upMoves * 2;
 export const coinMult = (upMagnet: number): number => 1 + upMagnet * 0.1;
 export const maxQuests = (upQuests: number): number => Math.min(1 + upQuests, NCOLORS);
 
-export const movesUpgradeCost = (lvl: number): number => Math.round((150 * Math.pow(1.7, lvl)) / 10) * 10;
+// Ходы подешевели в разы, рост цены стал заметно плавнее
+export const movesUpgradeCost = (lvl: number): number => Math.round((60 * Math.pow(1.22, lvl)) / 10) * 10;
 export const magnetUpgradeCost = (lvl: number): number => Math.round((250 * Math.pow(1.8, lvl)) / 10) * 10;
 export const questUpgradeCost = (lvl: number): number => Math.round((200 * Math.pow(1.75, lvl)) / 10) * 10;
 
@@ -129,6 +147,8 @@ export function defaultSave(): SaveData {
     upRod: 0,
     upPaint: 0,
     upTeleport: 0,
+    upPocket: 0,
+    pocket: [],
     quests: [makeQuest(0)],
     questsDone: 0,
     exotics: [],
@@ -153,6 +173,22 @@ function sanitizeQuest(q: Partial<Quest> | undefined): Quest | null {
     progress: Math.min(Math.max(0, q.progress || 0), Math.max(1, q.goal)),
     tier: Math.max(0, q.tier || 0),
   };
+}
+
+/** Ограничивает и чистит сохранённый карман */
+function sanitizePocket(raw: unknown, slots: number): PocketPiece[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PocketPiece[] = [];
+  for (const it of raw as Partial<PocketPiece>[]) {
+    if (it && typeof it.color === "number" && typeof it.kind === "string") {
+      out.push({
+        color: Math.min(Math.max(0, Math.floor(it.color)), NCOLORS - 1),
+        kind: (["normal", "lineH", "lineV", "cross", "star"].includes(it.kind) ? it.kind : "normal") as Kind,
+      });
+    }
+    if (out.length >= slots) break;
+  }
+  return out;
 }
 
 /** Доводит список заданий до нужного размера, не дублируя цвета */
@@ -203,6 +239,8 @@ export function loadSave(): SaveData {
       upPaint: clampLvl(p.upPaint, ABILITY_MAX_LVL),
       // миграция: старый «Двойник» (upClone) зачитывается как «Телепорт»
       upTeleport: clampLvl(p.upTeleport ?? p.upClone, ABILITY_MAX_LVL),
+      upPocket: clampLvl(p.upPocket, MAX_POCKET_LVL),
+      pocket: sanitizePocket(p.pocket, clampLvl(p.upPocket, MAX_POCKET_LVL)),
       quests,
       questsDone,
       exotics: Array.isArray(p.exotics) ? (p.exotics as ExoticEntry[]).slice(0, 50) : [],
