@@ -651,58 +651,106 @@ export class Engine {
     return steps;
   }
 
-  /** Двойник: скопировать фигуру в соседние клетки (L1 — только цвет, L2+ — и тип) */
-  clonePiece(src: Cell, dsts: Cell[], copyKind: boolean): Step[] {
-    const s = this.grid[src.r][src.c];
-    if (!s) return [];
-    let any = false;
-    dsts.forEach((d) => {
-      const p = this.grid[d.r]?.[d.c];
-      if (!p || p.kind === "star") return;
-      p.color = s.color;
-      p.kind = copyKind && s.kind !== "star" ? s.kind : "normal";
-      any = true;
-    });
-    if (!any) return [];
-    const steps: Step[] = [];
-    this.cascade(steps, dsts[0]);
+  /**
+   * Телепорт: поменять местами любые две фигуры в ЛЮБЫХ клетках поля.
+   * L2+: молнии в точках обмена активируются; L3: звезда в точке обмена взрывается.
+   * Если матч не сложился — фигуры просто остаются на новых местах (тактика!).
+   */
+  teleportSwap(a: Cell, b: Cell, lvl: number): Step[] {
+    const pa = this.grid[a.r][a.c];
+    const pb = this.grid[b.r][b.c];
+    if (!pa || !pb || (a.r === b.r && a.c === b.c)) return [];
+    const pre = this.snapshot();
+    this.swap(a, b);
+    const steps: Step[] = [{ t: "swap", a, b, back: false, grid: pre }];
+    const atA = this.grid[a.r][a.c]!;
+    const atB = this.grid[b.r][b.c]!;
+    if (lvl >= 3 && (atA.kind === "star" || atB.kind === "star")) {
+      const starPos = atA.kind === "star" ? a : b;
+      const otherPos = starPos === a ? b : a;
+      this.starBlast(steps, starPos, this.grid[otherPos.r][otherPos.c]!);
+      return steps;
+    }
+    const boltCells: Cell[] = [];
+    if (lvl >= 2) {
+      if (isBolt(atA.kind)) boltCells.push(a);
+      if (isBolt(atB.kind)) boltCells.push(b);
+    }
+    if (boltCells.length) {
+      this.boltCombo(steps, boltCells);
+      return steps;
+    }
+    this.cascade(steps, b);
     return steps;
   }
 
-  // ── обучающая доска (нулевой заход) ───────────────────
+  // ── обучающие доски (нулевой заход) ───────────────────
 
   /**
-   * Детерминированная доска без матчей (узор (r*3+c)%6) с тремя подстроенными
-   * комбинациями: 3 в ряд, 4 в ряд (молния), 5 в ряд (звезда).
+   * Доска для этапа обучения. База — детерминированный узор без матчей
+   * ((r*3+c)%6), поверх красится одна заготовка под свап этапа:
+   *  0: три в ряд            — свап (2,3)↔(2,4)
+   *  1: четыре в ряд (молния) — свап (5,4)↔(4,4)
+   *  2: T-форма (двойная)     — свап (5,4)↔(5,5)
+   *  3: пять в ряд (звезда)   — свап (8,3)↔(7,3)
+   *  4: одиночная звезда в (5,4) — свап с любой соседней фигурой
+   *  5: две звезды (5,4) и (5,5) — свап между ними
    */
-  loadTutorialBoard(): void {
-    const g: Grid = Array.from({ length: ROWS }, (_, r) =>
-      Array.from({ length: COLS }, (_, c) => mk((r * 3 + c) % NCOLORS))
-    );
-    const paint = (r: number, c: number, color: number): void => {
-      g[r][c]!.color = color;
+  loadTutorialStage(stage: number): void {
+    const paintSetup = (g: Grid): void => {
+      const paint = (r: number, c: number, color: number): void => {
+        g[r][c]!.color = color;
+      };
+      const star = (r: number, c: number): void => {
+        g[r][c] = mk(0, "star");
+      };
+      switch (stage) {
+        case 0:
+          paint(2, 0, 2);
+          paint(2, 1, 0);
+          paint(2, 2, 0);
+          paint(2, 3, 1);
+          paint(2, 4, 0);
+          break;
+        case 1:
+          paint(5, 2, 2);
+          paint(5, 3, 2);
+          paint(5, 4, 3);
+          paint(5, 5, 2);
+          paint(4, 4, 2);
+          break;
+        case 2:
+          paint(5, 2, 1);
+          paint(5, 3, 1);
+          paint(5, 4, 4);
+          paint(5, 5, 1);
+          paint(4, 4, 1);
+          paint(6, 4, 1);
+          break;
+        case 3:
+          paint(8, 1, 4);
+          paint(8, 2, 4);
+          paint(8, 3, 5);
+          paint(8, 4, 4);
+          paint(8, 5, 4);
+          paint(7, 3, 4);
+          break;
+        case 4:
+          star(5, 4);
+          break;
+        default:
+          star(5, 4);
+          star(5, 5);
+          break;
+      }
     };
-    // Заготовки идут СВЕРХУ ВНИЗ, потому что очистка ряда роняет только то,
-    // что ВЫШЕ него. Порядок свапов A(верх)→B(середина)→C(низ) не ломает доски.
-    // свап A: (2,3)<->(2,4) → три красных в ряд 2:1..3
-    paint(2, 0, 2);
-    paint(2, 1, 0);
-    paint(2, 2, 0);
-    paint(2, 3, 1);
-    paint(2, 4, 0);
-    // свап B: (5,4)<->(4,4) → четыре зелёных в ряд 5:2..5 → молния
-    paint(5, 2, 2);
-    paint(5, 3, 2);
-    paint(5, 4, 3);
-    paint(5, 5, 2);
-    paint(4, 4, 2);
-    // свап C: (8,3)<->(7,3) → пять фиолетовых в ряд 8:1..5 → звезда в (8,3)
-    paint(8, 1, 4);
-    paint(8, 2, 4);
-    paint(8, 3, 5);
-    paint(8, 4, 4);
-    paint(8, 5, 4);
-    paint(7, 3, 4);
-    this.grid = g;
+    for (let attempt = 0; attempt < 80; attempt++) {
+      const g: Grid = Array.from({ length: ROWS }, (_, r) =>
+        Array.from({ length: COLS }, (_, c) => mk((r * 3 + c) % NCOLORS))
+      );
+      paintSetup(g);
+      this.grid = g;
+      if (this.matchGroups().length === 0 && this.hasMoves()) return;
+    }
   }
 }

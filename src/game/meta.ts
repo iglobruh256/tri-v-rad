@@ -1,4 +1,5 @@
-// Мета-прогрессия: монеты, прокачка, задания, промокоды и журнал экзотики.
+// Мета-прогрессия: монеты, прокачка, способности, задания, промокоды,
+// журнал экзотики и настройки (звук/музыка/эффекты).
 
 import { NCOLORS } from "./core";
 
@@ -11,17 +12,20 @@ export const STAR_COINS = 12; // звезда — чуть больше молн
 export const WIN_BONUS = 50; // + за победу
 export const WIN_BONUS_PER_MOVE = 4; // + за каждый сэкономленный ход
 export const PROMO_CODE = "тест";
-export const PROMO_MOVES = 50;
-export const PROMO_COINS = 1000; // промокод даёт ещё и «много-много денег»
+export const PROMO_MOVES = 120;
+export const PROMO_COINS = 1_000_000; // промокод даёт миллион монет
 
 // ── способности (усилители) ────────────────────────────
-export type AbilityId = "hammer" | "rod" | "paint" | "clone";
-export const ABILITY_IDS: AbilityId[] = ["hammer", "rod", "paint", "clone"];
+export type AbilityId = "hammer" | "rod" | "paint" | "teleport";
+export const ABILITY_IDS: AbilityId[] = ["hammer", "rod", "paint", "teleport"];
 export const ABILITY_MAX_LVL = 3;
+
+/** Применений за заход = уровню способности (прокачал — больше, как с ходами) */
+export const usesFor = (lvl: number): number => lvl;
 
 /** Цена повышения уровня способности (lvl → lvl+1) */
 export const abilityCost = (id: AbilityId, lvl: number): number => {
-  const base = { hammer: 200, rod: 280, paint: 160, clone: 240 }[id];
+  const base = { hammer: 200, rod: 280, paint: 160, teleport: 240 }[id];
   return Math.round((base * Math.pow(2.1, lvl)) / 10) * 10;
 };
 
@@ -37,7 +41,7 @@ export const PAINT_CD = [5, 5, 4];
 export const PAINT_BOLT_SURCHARGE = 3; // перекраска молнии дороже
 export const PAINT_STAR_SURCHARGE = 8; // работа со звездой дороже
 export const PAINT_STAR_WIPE_CD = 20; // L3: покраска звезды = полное стирание
-export const CLONE_CD = [6, 8, 10];
+export const TELEPORT_CD = [5, 6, 7];
 
 // ── типы ────────────────────────────────────────────────
 export interface Quest {
@@ -66,19 +70,22 @@ export interface SaveData {
   upHammer: number; // уровень способности «Молот» (0 = не куплена)
   upRod: number; // «Электрожезл»
   upPaint: number; // «Краски»
-  upClone: number; // «Двойник»
+  upTeleport: number; // «Телепорт»
   quests: Quest[]; // активные задания (1..NCOLORS)
   questsDone: number; // сколько заданий выполнено всего — растит награды
   exotics: ExoticEntry[];
   promoUsed: boolean;
   pendingPromoMoves: number; // ждёт следующего захода
   tutorialDone: boolean; // пройден ли нулевой (обучающий) заход
+  reducedFx: boolean; // отключить мерцание и вспышки
+  musicVol: number; // 0..1
+  proceduralMusic: boolean; // синтетический саундтрек вкл/выкл
   runs: number;
   wins: number;
   best: number;
 }
 
-const SAVE_KEY = "molnienosno.save.v2";
+const SAVE_KEY = "molnienosno.save.v3";
 
 // ── формулы ─────────────────────────────────────────────
 export const questGoal = (tier: number): number => Math.min(24 + tier * 6, 90);
@@ -92,7 +99,7 @@ export function makeQuest(tier: number, usedColors: number[] = []): Quest {
   for (let c = 0; c < NCOLORS; c++) if (!usedColors.includes(c)) free.push(c);
   const pool = free.length ? free : [Math.floor(Math.random() * NCOLORS)];
   const color = pool[Math.floor(Math.random() * pool.length)];
-  return { id: QUEST_ID++ + Date.now() % 100000, color, goal: questGoal(tier), progress: 0, tier };
+  return { id: QUEST_ID++ + (Date.now() % 100000), color, goal: questGoal(tier), progress: 0, tier };
 }
 
 export const baseMovesFor = (upMoves: number): number => Math.min(14 + upMoves * 2, 40);
@@ -112,7 +119,7 @@ export const targetFor = (run: number): number => 2600 + (run - 1) * 1300;
 
 export function defaultSave(): SaveData {
   return {
-    v: 2,
+    v: 3,
     coins: 0,
     upMoves: 0,
     upMagnet: 0,
@@ -120,13 +127,16 @@ export function defaultSave(): SaveData {
     upHammer: 0,
     upRod: 0,
     upPaint: 0,
-    upClone: 0,
+    upTeleport: 0,
     quests: [makeQuest(0)],
     questsDone: 0,
     exotics: [],
     promoUsed: false,
     pendingPromoMoves: 0,
     tutorialDone: false,
+    reducedFx: false,
+    musicVol: 0.8,
+    proceduralMusic: true,
     runs: 0,
     wins: 0,
     best: 0,
@@ -136,7 +146,7 @@ export function defaultSave(): SaveData {
 function sanitizeQuest(q: Partial<Quest> | undefined): Quest | null {
   if (!q || typeof q.goal !== "number" || typeof q.color !== "number") return null;
   return {
-    id: typeof q.id === "number" ? q.id : QUEST_ID++ + Date.now() % 100000,
+    id: typeof q.id === "number" ? q.id : QUEST_ID++ + (Date.now() % 100000),
     color: Math.min(Math.max(0, q.color), NCOLORS - 1),
     goal: Math.max(1, q.goal),
     progress: Math.min(Math.max(0, q.progress || 0), Math.max(1, q.goal)),
@@ -153,13 +163,15 @@ export function ensureQuests(quests: Quest[], count: number, questsDone: number)
   return res.slice(0, count);
 }
 
+const clampLvl = (n: unknown, max: number): number => Math.min(Math.max(0, Number(n) || 0), max);
+
 export function loadSave(): SaveData {
   const def = defaultSave();
   try {
-    const raw = localStorage.getItem(SAVE_KEY);
+    const raw = localStorage.getItem(SAVE_KEY) ?? localStorage.getItem("molnienosno.save.v2");
     if (!raw) return def;
-    const p = JSON.parse(raw) as Partial<SaveData> & { quest?: Partial<Quest> };
-    const upQuests = Math.min(Math.max(0, Number(p.upQuests) || 0), MAX_QUESTS_LVL);
+    const p = JSON.parse(raw) as Partial<SaveData> & { quest?: Partial<Quest>; upClone?: number };
+    const upQuests = clampLvl(p.upQuests, MAX_QUESTS_LVL);
     const questsDone = Math.max(0, Number(p.questsDone) || 0);
 
     let quests: Quest[] = [];
@@ -173,7 +185,6 @@ export function loadSave(): SaveData {
         }
       }
     } else if (p.quest) {
-      // миграция со старого одиночного задания
       const sq = sanitizeQuest(p.quest as Partial<Quest>);
       if (sq) quests = [sq];
     }
@@ -181,21 +192,25 @@ export function loadSave(): SaveData {
     quests = ensureQuests(quests, maxQuests(upQuests), questsDone);
 
     return {
-      v: 2,
+      v: 3,
       coins: Math.max(0, Number(p.coins) || 0),
-      upMoves: Math.min(Math.max(0, Number(p.upMoves) || 0), MAX_MOVES_LVL),
-      upMagnet: Math.min(Math.max(0, Number(p.upMagnet) || 0), MAX_MAGNET_LVL),
+      upMoves: clampLvl(p.upMoves, MAX_MOVES_LVL),
+      upMagnet: clampLvl(p.upMagnet, MAX_MAGNET_LVL),
       upQuests,
-      upHammer: Math.min(Math.max(0, Number(p.upHammer) || 0), ABILITY_MAX_LVL),
-      upRod: Math.min(Math.max(0, Number(p.upRod) || 0), ABILITY_MAX_LVL),
-      upPaint: Math.min(Math.max(0, Number(p.upPaint) || 0), ABILITY_MAX_LVL),
-      upClone: Math.min(Math.max(0, Number(p.upClone) || 0), ABILITY_MAX_LVL),
+      upHammer: clampLvl(p.upHammer, ABILITY_MAX_LVL),
+      upRod: clampLvl(p.upRod, ABILITY_MAX_LVL),
+      upPaint: clampLvl(p.upPaint, ABILITY_MAX_LVL),
+      // миграция: старый «Двойник» (upClone) зачитывается как «Телепорт»
+      upTeleport: clampLvl(p.upTeleport ?? p.upClone, ABILITY_MAX_LVL),
       quests,
       questsDone,
       exotics: Array.isArray(p.exotics) ? (p.exotics as ExoticEntry[]).slice(0, 50) : [],
       promoUsed: !!p.promoUsed,
       pendingPromoMoves: Math.max(0, Number(p.pendingPromoMoves) || 0),
       tutorialDone: !!p.tutorialDone,
+      reducedFx: !!p.reducedFx,
+      musicVol: Math.min(1, Math.max(0, typeof p.musicVol === "number" ? p.musicVol : 0.8)),
+      proceduralMusic: p.proceduralMusic !== false,
       runs: Math.max(0, Number(p.runs) || 0),
       wins: Math.max(0, Number(p.wins) || 0),
       best: Math.max(0, Number(p.best) || 0),

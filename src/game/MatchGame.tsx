@@ -23,10 +23,9 @@ import {
   type Step,
 } from "./core";
 import { drawGem, drawStarShape, roundedRectPath } from "./draw";
-import { sfx } from "./audio";
+import { music, sfx } from "./audio";
 import {
   BOLT_COINS,
-  CLONE_CD,
   CROSS_COINS,
   HAMMER_CD,
   INTERVAL_COINS,
@@ -38,10 +37,12 @@ import {
   ROD_STAR_CD,
   SCORE_INTERVAL,
   STAR_COINS,
+  TELEPORT_CD,
   WIN_BONUS,
   WIN_BONUS_PER_MOVE,
   makeQuest,
   questReward,
+  usesFor,
   type AbilityId,
   type ExoticEntry,
   type Quest,
@@ -54,7 +55,7 @@ export type ToolState =
   | { id: "hammer" }
   | { id: "rod"; mode: RodMode }
   | { id: "paint"; color: number | null }
-  | { id: "clone"; src: Cell | null };
+  | { id: "teleport"; src: Cell | null };
 
 // ── типы анимаций ───────────────────────────────────────
 // grid — снапшот доски на момент шага; рендер рисует «живые» фигуры из него,
@@ -144,7 +145,7 @@ export interface AbilityLevels {
   hammer: number;
   rod: number;
   paint: number;
-  clone: number;
+  teleport: number;
 }
 
 interface Props {
@@ -153,6 +154,7 @@ interface Props {
   questsDone: number;
   coinMultiplier: number;
   abilityLevels: AbilityLevels;
+  reducedFx: boolean;
   muted: boolean;
   onToggleMute: () => void;
   onOpenSettings: () => void;
@@ -165,7 +167,7 @@ const ABILITY_LIST: { id: AbilityId; name: string; hint: string }[] = [
   { id: "hammer", name: "МОЛОТ", hint: "Ломает фигуры: точка / крест / 3×3" },
   { id: "rod", name: "ЖЕЗЛ", hint: "Кует и активирует молнии, будит звёзды" },
   { id: "paint", name: "КРАСКИ", hint: "Перекрашивает фигуру в выбранный цвет" },
-  { id: "clone", name: "ДВОЙНИК", hint: "Копирует фигуру в соседнюю клетку" },
+  { id: "teleport", name: "ТЕЛЕПОРТ", hint: "Меняет местами любые две фигуры" },
 ];
 
 // награды за экзотические ситуации (базовые, до магнита)
@@ -185,6 +187,7 @@ export default function MatchGame({
   questsDone: initialQuestsDone,
   coinMultiplier,
   abilityLevels,
+  reducedFx,
   muted,
   onToggleMute,
   onOpenSettings,
@@ -202,7 +205,13 @@ export default function MatchGame({
   const [result, setResult] = useState<RunEnd | null>(null);
   const [promoToast, setPromoToast] = useState(run.bonusMoves > 0 && !run.tutorial);
   const [toolUi, setToolUi] = useState<ToolState>(null);
-  const [cdsUi, setCdsUi] = useState<Record<AbilityId, number>>({ hammer: 0, rod: 0, paint: 0, clone: 0 });
+  const [cdsUi, setCdsUi] = useState<Record<AbilityId, number>>({ hammer: 0, rod: 0, paint: 0, teleport: 0 });
+  const [usesUi, setUsesUi] = useState<Record<AbilityId, number>>({
+    hammer: usesFor(abilityLevels.hammer),
+    rod: usesFor(abilityLevels.rod),
+    paint: usesFor(abilityLevels.paint),
+    teleport: usesFor(abilityLevels.teleport),
+  });
   const [tutStageUi, setTutStageUi] = useState(0);
   const [glitchPhase, setGlitchPhase] = useState(-1);
   const [shapeUi, setShapeUi] = useState<HammerShape>("single");
@@ -212,7 +221,7 @@ export default function MatchGame({
   const st = useRef({
     engine: (() => {
       const e = new Engine();
-      if (run.tutorial) e.loadTutorialBoard();
+      if (run.tutorial) e.loadTutorialStage(0);
       return e;
     })(),
     anim: null as Anim | null,
@@ -226,13 +235,19 @@ export default function MatchGame({
     levelScore: 0,
     target: run.target,
     targetHit: false,
-    // способности
-    cds: { hammer: 0, rod: 0, paint: 0, clone: 0 } as Record<AbilityId, number>,
+    // способности: КД в ходах + лимит применений за заход (= уровню)
+    cds: { hammer: 0, rod: 0, paint: 0, teleport: 0 } as Record<AbilityId, number>,
+    uses: {
+      hammer: usesFor(abilityLevels.hammer),
+      rod: usesFor(abilityLevels.rod),
+      paint: usesFor(abilityLevels.paint),
+      teleport: usesFor(abilityLevels.teleport),
+    } as Record<AbilityId, number>,
     lvls: { ...abilityLevels },
     hammerShape: "single" as HammerShape,
     rodDir: "h" as "h" | "v",
     paintColor: null as number | null,
-    cloneSrc: null as Cell | null,
+    teleSrc: null as Cell | null,
     // обучение
     tutStage: 0,
     tutStar: null as Cell | null,
@@ -273,6 +288,17 @@ export default function MatchGame({
       return () => clearTimeout(t);
     }
   }, [promoToast]);
+
+  // музыка: приглушаем на паузе/итогах, в меню возвращаем спокойный слой
+  useEffect(() => {
+    music.setDucked(paused || !!result);
+  }, [paused, result]);
+  useEffect(() => {
+    return () => {
+      music.setIntensity(0);
+      music.setDucked(false);
+    };
+  }, []);
 
   // ── вспомогательные ────────────────────────────────────
   const cellCenter = (r: number, c: number): { x: number; y: number } => {
@@ -429,10 +455,21 @@ export default function MatchGame({
   const setTool = (t: ToolState): void => {
     const s = st.current;
     s.tool = t;
-    s.cloneSrc = null;
+    s.teleSrc = null;
     s.paintColor = t && t.id === "paint" ? t.color : null;
     setToolUi(t);
     sfx.click();
+  };
+
+  const consumeUse = (id: AbilityId): boolean => {
+    const s = st.current;
+    if (s.uses[id] <= 0) {
+      hint("ЗАРЯДЫ КОНЧИЛИСЬ — ВОССТАНОВЯТСЯ В СЛЕДУЮЩЕМ ЗАХОДЕ");
+      return false;
+    }
+    s.uses[id] -= 1;
+    setUsesUi({ ...s.uses });
+    return true;
   };
 
   const activateAbility = (id: AbilityId): void => {
@@ -442,6 +479,10 @@ export default function MatchGame({
     if (s.anim || s.queue.length) return;
     if (s.cds[id] > 0) {
       hint(`ПЕРЕЗАРЯДКА: ${s.cds[id]} ХОД.`);
+      return;
+    }
+    if (s.uses[id] <= 0) {
+      hint("ЗАРЯДЫ КОНЧИЛИСЬ — ВОССТАНОВЯТСЯ В СЛЕДУЮЩЕМ ЗАХОДЕ");
       return;
     }
     if (s.tool?.id === id) {
@@ -464,7 +505,7 @@ export default function MatchGame({
       setTool({ id: "paint", color: null });
       return;
     }
-    setTool({ id: "clone", src: null });
+    setTool({ id: "teleport", src: null });
   };
 
   const queueSteps = (steps: Step[]): void => {
@@ -497,6 +538,8 @@ export default function MatchGame({
     const s = st.current;
     const t = s.tool;
     if (!t || s.anim || s.queue.length || s.finished || s.glitch) return;
+    // лимит применений за заход (телепорт: заряд тратится при выборе второй клетки)
+    if (!(t.id === "teleport" && s.teleSrc) && !consumeUse(t.id)) return;
     const lvl = s.lvls[t.id];
     if (lvl <= 0) return;
     if (s.cds[t.id] > 0) {
@@ -612,104 +655,88 @@ export default function MatchGame({
       return;
     }
 
-    if (t.id === "clone") {
-      if (!s.cloneSrc) {
-        if (piece.kind === "star") {
-          hint("ЗВЕЗДУ СКОПИРОВАТЬ НЕЛЬЗЯ");
-          return;
-        }
-        s.cloneSrc = cell;
-        setToolUi({ id: "clone", src: cell });
+    if (t.id === "teleport") {
+      if (!s.teleSrc) {
+        s.teleSrc = cell;
+        setToolUi({ id: "teleport", src: cell });
         sfx.select();
-        addFloat(cell.r, cell.c, "ТЕПЕРЬ ЦЕЛЬ РЯДОМ", "#3fa9ff", Math.round(s.cell * 0.3), true);
+        addFloat(cell.r, cell.c, "ТЕПЕРЬ ВТОРАЯ КЛЕТКА", "#3fa9ff", Math.round(s.cell * 0.3), true);
         return;
       }
-      const src = s.cloneSrc;
-      const dist = Math.abs(src.r - cell.r) + Math.abs(src.c - cell.c);
+      const src = s.teleSrc;
       if (src.r === cell.r && src.c === cell.c) {
-        s.cloneSrc = null;
-        setToolUi({ id: "clone", src: null });
+        s.teleSrc = null;
+        setToolUi({ id: "teleport", src: null });
         return;
       }
-      if (dist !== 1) {
-        hint("ЦЕЛЬ ДОЛЖНА БЫТЬ ВПЛОТНУЮ");
-        return;
-      }
-      const dsts: Cell[] = [cell];
-      if (lvl >= 3) {
-        const dr = Math.sign(cell.r - src.r);
-        const dc = Math.sign(cell.c - src.c);
-        dsts.push({ r: cell.r + dr, c: cell.c + dc });
-      }
-      const steps = s.engine.clonePiece(src, dsts, lvl >= 2);
+      const steps = s.engine.teleportSwap(src, cell, lvl);
       if (!steps.length) {
-        hint("НЕЛЬЗЯ КОПИРОВАТЬ НА ЗВЕЗДУ");
+        hint("НЕ ПОЛУЧИЛОСЬ");
         return;
       }
-      s.cds.clone = CLONE_CD[lvl - 1];
-      burst(cell.r, cell.c, GEM_COLORS[piece.color]?.base ?? "#ffffff", 12, 3.4);
+      s.cds.teleport = TELEPORT_CD[lvl - 1];
+      burst(cell.r, cell.c, "#b06bff", 14, 3.6);
       sfx.swap();
       queueSteps(steps);
-      s.cloneSrc = null;
+      s.teleSrc = null;
       setToolUi(null);
       s.tool = null;
       bumpCds();
+      return;
     }
   };
 
   const bumpCds = (): void => setCdsUi({ ...st.current.cds });
 
   // ── обучение (нулевой заход) ──────────────────────────
+  // Этапы 0..3 — фиксированные свапы, 4 — звезда с любой соседней, 5 — две звезды.
   const TUT_PAIRS: [Cell, Cell][] = [
-    [{ r: 2, c: 3 }, { r: 2, c: 4 }], // A: три в ряд (верх)
-    [{ r: 5, c: 4 }, { r: 4, c: 4 }], // B: четыре в ряд → молния (середина)
-    [{ r: 8, c: 3 }, { r: 7, c: 3 }], // C: пять в ряд → звезда (низ)
+    [{ r: 2, c: 3 }, { r: 2, c: 4 }], // 0: три в ряд
+    [{ r: 5, c: 4 }, { r: 4, c: 4 }], // 1: четыре в ряд → молния
+    [{ r: 5, c: 4 }, { r: 5, c: 5 }], // 2: T-форма → двойная молния
+    [{ r: 8, c: 3 }, { r: 7, c: 3 }], // 3: пять в ряд → звезда
   ];
 
   const advanceTutorial = (): void => {
     const s = st.current;
     if (!run.tutorial || s.glitch || s.finished) return;
-    if (s.tutStage < 3) {
-      // после свапа C ловим родившуюся звезду
-      if (s.tutStage === 2 && s.tutStar) {
-        s.tutStage = 3;
-        setTutStageUi(3);
-        return;
-      }
-      if (s.tutStage < 2) {
-        s.tutStage += 1;
-        setTutStageUi(s.tutStage);
-      }
+    if (s.tutStage >= 5) {
+      startAnomaly(); // финал обучения
       return;
     }
-    // этап 3 завершён — глитч
-    startGlitch();
+    s.tutStage += 1;
+    s.engine.loadTutorialStage(s.tutStage);
+    s.tutStar = s.tutStage === 4 ? { r: 5, c: 4 } : null;
+    setTutStageUi(s.tutStage);
   };
 
-  const startGlitch = (): void => {
+  const startAnomaly = (): void => {
     const s = st.current;
     if (s.glitch || s.finished) return;
     s.glitch = true;
     s.finished = true;
     sfx.bad();
     setGlitchPhase(0);
-    setTimeout(() => setGlitchPhase(1), 700);
+    setTimeout(() => setGlitchPhase(1), 900);
     setTimeout(() => {
       setGlitchPhase(2);
       sfx.lose();
-    }, 1700);
-    setTimeout(() => setGlitchPhase(3), 2700);
-    setTimeout(() => {
-      onFinish({
-        score: s.score,
-        won: true,
-        coins: s.coins,
-        quests: s.quests.map((q) => ({ ...q })),
-        questsDone: s.questsDone,
-        exotics: [...s.exoticsRun],
-        tutorial: true,
-      });
-    }, 3900);
+    }, 2000);
+    setTimeout(() => setGlitchPhase(3), 3100);
+  };
+
+  const exitTutorial = (): void => {
+    const s = st.current;
+    sfx.unlock();
+    onFinish({
+      score: s.score,
+      won: true,
+      coins: s.coins,
+      quests: s.quests.map((q) => ({ ...q })),
+      questsDone: s.questsDone,
+      exotics: [...s.exoticsRun],
+      tutorial: true,
+    });
   };
 
   // ── потребление шагов движка ──────────────────────────
@@ -882,12 +909,12 @@ export default function MatchGame({
       if (step.starBeams.length) sfx.star();
 
       if (step.wipe) {
-        s.flashes.push({ t0: now + 80, dur: 420, alpha: 0.85, color: "rgba(255,246,201,1)" });
+        if (!reducedFx) s.flashes.push({ t0: now + 80, dur: 420, alpha: 0.85, color: "rgba(255,246,201,1)" });
         sfx.wipe();
         addFloat(Math.floor(ROWS / 2), Math.floor(COLS / 2) - 1, "СТЁРТО ВСЁ", "#fff6c9", Math.round(s.cell * 0.62), true);
       }
 
-      s.shake = Math.max(s.shake, step.shake);
+      s.shake = reducedFx ? Math.min(s.shake, 3) : Math.max(s.shake, step.shake);
       s.anim = { kind: "die", t0: now + 40, dur: 230, pops: step.pops, spawns: step.spawns, grid: step.grid };
       return;
     }
@@ -913,16 +940,28 @@ export default function MatchGame({
 
     // обучение: разрешены только свапы из сценария
     if (run.tutorial) {
-      if (s.tutStage < 3) {
+      if (s.tutStage <= 3) {
+        // этапы 0..3 — фиксированная пара
         const [p, q] = TUT_PAIRS[s.tutStage];
         const ok = (a.r === p.r && a.c === p.c && b.r === q.r && b.c === q.c) || (a.r === q.r && a.c === q.c && b.r === p.r && b.c === p.c);
         if (!ok) {
           hint("СЛЕДУЙ УКАЗКЕ ИНСТРУКТОРА!");
           return;
         }
-      } else if (!s.tutStar || !((a.r === s.tutStar.r && a.c === s.tutStar.c) || (b.r === s.tutStar.r && b.c === s.tutStar.c))) {
-        hint("СВАПНИ ЗВЕЗДУ С СОСЕДНЕЙ ФИГУРОЙ!");
-        return;
+      } else if (s.tutStage === 4) {
+        // этап 4 — звезда с любой соседней фигурой
+        if (!s.tutStar || !((a.r === s.tutStar.r && a.c === s.tutStar.c) || (b.r === s.tutStar.r && b.c === s.tutStar.c))) {
+          hint("СВАПНИ ЗВЕЗДУ С СОСЕДНЕЙ ФИГУРОЙ!");
+          return;
+        }
+      } else {
+        // этап 5 — две звезды между собой
+        const [p, q] = [{ r: 5, c: 4 }, { r: 5, c: 5 }];
+        const ok = (a.r === p.r && a.c === p.c && b.r === q.r && b.c === q.c) || (a.r === q.r && a.c === q.c && b.r === p.r && b.c === p.c);
+        if (!ok) {
+          hint("СВАПНИ ДВЕ ЗВЕЗДЫ МЕЖДУ СОБОЙ!");
+          return;
+        }
       }
     }
 
@@ -1090,6 +1129,7 @@ export default function MatchGame({
     ro.observe(wrap);
 
     let raf = 0;
+    let lastMusicT = 0;
     const loop = (now: number): void => {
       raf = requestAnimationFrame(loop);
       const s = st.current;
@@ -1133,6 +1173,14 @@ export default function MatchGame({
       s.rings = s.rings.filter((r) => now < r.t0 + r.dur);
       s.flashes = s.flashes.filter((f) => now < f.t0 + f.dur);
       s.shake = Math.max(0, s.shake - 0.9);
+
+      // музыка: чем глубже заход (очки к цели + потраченные ходы), тем плотнее слой
+      if (!run.tutorial && (now - lastMusicT > 300 || lastMusicT === 0)) {
+        lastMusicT = now;
+        const prog = s.target > 0 ? Math.min(1, s.levelScore / s.target) : 0;
+        const spent = run.moves > 0 ? 1 - s.movesLeft / run.moves : 0;
+        music.setIntensity(clamp(prog * 0.55 + spent * 0.5, 0.05, 1));
+      }
 
       render(now);
     };
@@ -1262,6 +1310,8 @@ export default function MatchGame({
         );
       }
 
+      const anim8 = !reducedFx; // «уменьшить мерцание»: статичные спец-фигуры
+
       // умирающие фигуры
       dieMap.forEach(({ p, k }) => {
         const cx = p.c * s.cell + s.cell / 2;
@@ -1271,7 +1321,7 @@ export default function MatchGame({
         ctx.translate(cx, cy);
         ctx.scale(1 - k * 0.55, 1 - k * 0.55);
         ctx.rotate(k * 0.35);
-        drawGem(ctx, 0, 0, s.cell, p.color, p.kind, now, p.r * COLS + p.c);
+        drawGem(ctx, 0, 0, s.cell, p.color, p.kind, now, p.r * COLS + p.c, anim8);
         ctx.restore();
       });
 
@@ -1286,17 +1336,17 @@ export default function MatchGame({
             ctx.save();
             ctx.translate(pos.x, pos.y);
             ctx.scale(sc, sc);
-            drawGem(ctx, 0, 0, s.cell, p.color, p.kind, now, r * COLS + c);
+            drawGem(ctx, 0, 0, s.cell, p.color, p.kind, now, r * COLS + c, anim8);
             ctx.restore();
           } else {
-            drawGem(ctx, pos.x, pos.y, s.cell, p.color, p.kind, now, r * COLS + c);
+            drawGem(ctx, pos.x, pos.y, s.cell, p.color, p.kind, now, r * COLS + c, anim8);
           }
         })
       );
       // свап-фигуры поверх
       swapPos.forEach((pos, id) => {
         const piece = s.anim?.kind === "swap" ? (id === s.anim.vpA.id ? s.anim.vpA : s.anim.vpB) : findPieceById(id);
-        if (piece) drawGem(ctx, pos.x, pos.y, s.cell, piece.color, piece.kind, now, id);
+        if (piece) drawGem(ctx, pos.x, pos.y, s.cell, piece.color, piece.kind, now, id, anim8);
       });
       // новые спец-фигуры в клетках спавна (их нет в живой сетке — они уже в engine.grid)
       if (s.anim?.kind === "die") {
@@ -1772,43 +1822,56 @@ export default function MatchGame({
 
       {/* оверлей обучения */}
       {run.tutorial && glitchPhase < 0 && (
-        <div className="absolute bottom-4 left-4 z-20 max-w-[340px] rise-in" key={tutStageUi}>
+        <div className="absolute bottom-4 left-4 z-20 max-w-[360px] rise-in" key={tutStageUi}>
           <div className="panel-frame cut">
             <div className="panel-in cut px-4 py-3">
               <div className="flex items-center gap-2 mb-1.5">
                 <span className="w-2 h-2 bg-grn low-pulse rounded-full" />
                 <span className="font-disp text-[10px] tracking-[0.25em] text-grn">ИНСТРУКТОР «ГРОМ»</span>
-                <span className="ml-auto font-body text-[10px] text-dim tabnum">{tutStageUi + 1}/4</span>
+                <span className="ml-auto font-body text-[10px] text-dim tabnum">{tutStageUi + 1}/6</span>
               </div>
               <p className="font-body text-xs text-snow leading-snug">
                 {tutStageUi === 0 && "Здравия желаю, боец! Это тренировочный заход №0. Потяни фигуру в сторону — собери три в ряд. Следуй зелёной указке."}
                 {tutStageUi === 1 && "Неплохо! Четыре в ряд куют МОЛНИЮ. Попав в комбо, она сносит целый ряд или колонку. Выкуй молнию по указке."}
-                {tutStageUi === 2 && "Пять в ряд — это ЗВЕЗДА. самая грозная фигура. Добудь её по указке."}
-                {tutStageUi === 3 && "Теперь свапни звезду с любой соседней фигурой — она сотрёт весь её цвет. Жми!"}
+                {tutStageUi === 2 && "Если линия пересекается сама с собой (буквой Т или Г) — куётся ДВОЙНАЯ МОЛНИЯ: бьёт и рядом, и колонкой. Сделай пересечение по указке."}
+                {tutStageUi === 3 && "Пять в ряд — это ЗВЕЗДА, самая грозная фигура. Добудь её по указке."}
+                {tutStageUi === 4 && "Свапни звезду с любой соседней фигурой — она сотрёт ВЕСЬ её цвет. Жми!"}
+                {tutStageUi === 5 && "А теперь главное: свапни ДВЕ ЗВЕЗДЫ между собой — они сотрут ВСЁ поле. Показываю один раз!"}
               </p>
             </div>
           </div>
         </div>
       )}
 
-      {/* глитч: компрометация обучения */}
+      {/* финал обучения: аномалия алгоритмов */}
       {glitchPhase >= 0 && (
-        <div className="absolute inset-0 z-30 flex items-center justify-center overflow-hidden">
-          <div className="absolute inset-0 bg-[rgba(4,7,16,0.9)] glitch-bg" />
-          <div className="relative text-center px-6">
+        <div className="absolute inset-0 z-30 flex items-center justify-center overflow-hidden p-4">
+          <div className="absolute inset-0 bg-[rgba(4,7,16,0.92)] glitch-bg" />
+          <div className="relative text-center px-6 max-w-xl">
             {glitchPhase === 0 && (
-              <p className="font-body text-sm text-grn glitch-text">ИНСТРУКТОР «ГРОМ»: Отлично, боец. Ты готов. Теперь главное прави—</p>
+              <p className="font-body text-sm text-grn glitch-text">ИНСТРУКТОР «ГРОМ»: Отлично, боец. Ты усвоил всё. Теперь главное прави—</p>
             )}
             {glitchPhase >= 1 && (
-              <p className="font-disp text-3xl sm:text-5xl text-red2 glitch-text tracking-wider">▓▓ ПЕРЕХВАТ СИГНАЛА ▓▓</p>
+              <p className="font-disp text-2xl sm:text-4xl text-red2 glitch-text tracking-wider">⚠ ОБНАРУЖЕНО ВМЕШАТЕЛЬСТВО ⚠</p>
             )}
             {glitchPhase >= 2 && (
-              <p className="mt-4 font-body text-xs text-dim glitch-text">
-                ОШИБКА ЦЕЛОСТНОСТИ 0xГР0М · канал инструктора разорван · кто-то очень не хочет, чтобы ты учился…
+              <p className="mt-4 font-body text-xs text-dim glitch-text leading-relaxed">
+                АЛГОРИТМЫ ГЕНЕРАТОРА МОДИФИЦИРОВАНЫ ИЗВНЕ · результаты этого захода нельзя считать чистыми · данные скомпрометированы · протокол тренировки прерван
               </p>
             )}
             {glitchPhase >= 3 && (
-              <p className="mt-6 font-disp text-lg text-snow tracking-widest">СОЕДИНЕНИЕ ВОССТАНОВЛЕНО. ПРОДОЛЖАЙ.</p>
+              <>
+                <p className="mt-5 font-disp text-base text-snow tracking-widest leading-relaxed">
+                  ЗАХОД №0 НЕ ЗАСЧИТАН.
+                  <br />
+                  <span className="text-dim text-xs font-body tracking-normal">
+                    Выйди в меню через настройки — и сразу начни настоящий заход №1.
+                  </span>
+                </p>
+                <button onClick={exitTutorial} className="btn-arcade cut px-6 py-3 mt-5 inline-block">
+                  ПОНЯТНО, В МЕНЮ
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -2185,9 +2248,9 @@ function AbilityTile(p: TileProps) {
                 ))}
               </div>
             )}
-            {p.meta.id === "clone" && (
+            {p.meta.id === "teleport" && (
               <div className="font-body text-[10px] text-cy leading-tight">
-                {p.tool?.id === "clone" && p.tool.src ? "Теперь клетка-цель вплотную" : "Кликни фигуру-оригинал"}
+                {p.tool?.id === "teleport" && p.tool.src ? "Теперь кликни вторую фигуру" : "Кликни первую фигуру"}
               </div>
             )}
             <button onClick={p.onCancel} className="w-full font-body text-[10px] text-dim hover:text-snow">

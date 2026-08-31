@@ -78,6 +78,7 @@ export function drawStarShape(
 /**
  * Полная отрисовка фигуры.
  * cx, cy — центр; size — сторона ячейки.
+ * animate=false — статичный режим (без мерцания/пульсаций) для настройки «уменьшить мерцание».
  */
 export function drawGem(
   ctx: CanvasRenderingContext2D,
@@ -87,7 +88,8 @@ export function drawGem(
   colorIdx: number,
   kind: Kind,
   timeMs: number,
-  seed: number
+  seed: number,
+  animate: boolean = true
 ): void {
   const col = GEM_COLORS[colorIdx] ?? GEM_COLORS[0];
   const s = size * 0.84;
@@ -96,7 +98,7 @@ export function drawGem(
 
   if (kind === "star") {
     // звезда: сияющая подложка + золотая звезда + искры
-    const pulse = 0.5 + 0.5 * Math.sin(timeMs * 0.004 + seed);
+    const pulse = animate ? 0.5 + 0.5 * Math.sin(timeMs * 0.004 + seed) : 0.55;
     const halo = ctx.createRadialGradient(cx, cy, s * 0.1, cx, cy, s * 0.62);
     halo.addColorStop(0, "rgba(255,246,201,0.95)");
     halo.addColorStop(0.55, "rgba(255,214,77,0.55)");
@@ -107,7 +109,7 @@ export function drawGem(
     ctx.fillRect(cx - s * 0.65, cy - s * 0.65, s * 1.3, s * 1.3);
     ctx.restore();
 
-    const rot = Math.sin(timeMs * 0.0012 + seed) * 0.18;
+    const rot = animate ? Math.sin(timeMs * 0.0012 + seed) * 0.18 : 0;
     ctx.save();
     ctx.shadowColor = "#ffd64d";
     ctx.shadowBlur = 12 + 8 * pulse;
@@ -129,8 +131,8 @@ export function drawGem(
     ctx.strokeStyle = "rgba(255,255,255,0.9)";
     ctx.lineWidth = Math.max(1, s * 0.03);
     for (let i = 0; i < 4; i++) {
-      const a = timeMs * 0.0016 + seed + (Math.PI / 2) * i;
-      const rr = s * 0.5 + Math.sin(timeMs * 0.005 + i + seed) * s * 0.05;
+      const a = animate ? timeMs * 0.0016 + seed + (Math.PI / 2) * i : seed + (Math.PI / 2) * i;
+      const rr = animate ? s * 0.5 + Math.sin(timeMs * 0.005 + i + seed) * s * 0.05 : s * 0.5;
       const px = cx + Math.cos(a) * rr;
       const py = cy + Math.sin(a) * rr;
       const l = s * 0.07;
@@ -176,7 +178,7 @@ export function drawGem(
   ctx.restore();
 
   if (kind === "lineH" || kind === "lineV" || kind === "cross") {
-    const pulse = 0.5 + 0.5 * Math.sin(timeMs * 0.007 + seed);
+    const pulse = animate ? 0.5 + 0.5 * Math.sin(timeMs * 0.007 + seed) : 0.55;
     if (kind === "cross") {
       drawBolt(ctx, cx, cy, s * 0.72, 0, pulse);
       drawBolt(ctx, cx, cy, s * 0.72, Math.PI / 2, pulse);
