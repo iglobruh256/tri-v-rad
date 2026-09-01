@@ -23,10 +23,17 @@ export const ABILITY_MAX_LVL = 3;
 /** Применений за заход = уровню способности (прокачал — больше, как с ходами) */
 export const usesFor = (lvl: number): number => lvl;
 
-/** Цена повышения уровня способности (lvl → lvl+1) */
+/** Цена повышения уровня способности (lvl → lvl+1) — заметно подешевело */
 export const abilityCost = (id: AbilityId, lvl: number): number => {
-  const base = { hammer: 200, rod: 280, paint: 160, teleport: 240 }[id];
-  return Math.round((base * Math.pow(2.1, lvl)) / 10) * 10;
+  const base = { hammer: 120, rod: 150, paint: 90, teleport: 130 }[id];
+  return Math.round((base * Math.pow(1.5, lvl)) / 10) * 10;
+};
+
+/** Покупка дополнительных зарядов способности (+1 применение за заход) */
+export const MAX_CHARGES = 5;
+export const chargesUpgradeCost = (id: AbilityId, n: number): number => {
+  const base = { hammer: 80, rod: 100, paint: 60, teleport: 90 }[id];
+  return Math.round((base * Math.pow(1.35, n)) / 10) * 10;
 };
 
 /** КД в ходах; индекс = уровень способности − 1 */
@@ -54,9 +61,35 @@ export const MAX_POCKET_LVL = 3;
 export const pocketSlots = (lvl: number): number => lvl;
 export const pocketUpgradeCost = (lvl: number): number => Math.round((250 * Math.pow(1.6, lvl)) / 10) * 10;
 
+/** Случайная спец-фигура для заполнения кармана: 80% молния, 20% звезда */
+export function randomPocketPiece(): PocketPiece {
+  const color = Math.floor(Math.random() * NCOLORS);
+  if (Math.random() < 0.2) return { color, kind: "star" };
+  return { color, kind: Math.random() < 0.5 ? "lineH" : "lineV" };
+}
+
+/** Дозаполняет карман до числа слотов, не трогая уже лежащие фигуры */
+export function refillPocket(pocket: PocketPiece[], slots: number): PocketPiece[] {
+  const res = [...pocket];
+  while (res.length < slots) res.push(randomPocketPiece());
+  return res.slice(0, slots);
+}
+
 // ── реклама (симуляция rewarded-видео) ──────────────────
-export const AD_REWARD = 50;
-export const AD_COOLDOWN_MS = 40000;
+export type AdId = "coins" | "moves" | "pocket";
+export interface AdOption {
+  id: AdId;
+  title: string;
+  desc: string;
+  dur: number; // секунды «просмотра»
+  cooldown: number; // мс между просмотрами
+}
+export const AD_OPTIONS: AdOption[] = [
+  { id: "coins", title: "+300 МОНЕТ", desc: "Мешок монет сразу в копилку", dur: 12, cooldown: 120000 },
+  { id: "moves", title: "+5 ХОДОВ", desc: "Дополнительные ходы на следующий заход", dur: 15, cooldown: 240000 },
+  { id: "pocket", title: "ФИГУРА В КАРМАН", desc: "Случайная спец-фигура в карман (нужен карман)", dur: 10, cooldown: 180000 },
+];
+export const adCooldownUntil = (s: SaveData, id: AdId): number => s.adCooldowns[id] ?? 0;
 
 // ── типы ────────────────────────────────────────────────
 export interface Quest {
@@ -96,11 +129,15 @@ export interface SaveData {
   tutorialDone: boolean; // пройден ли нулевой (обучающий) заход
   reducedFx: boolean; // отключить мерцание и вспышки
   musicVol: number; // 0..1
-  proceduralMusic: boolean; // синтетический саундтрек вкл/выкл
+  musicMode: MusicMode; // встроенный саундтрек: авто-переход / только спокойный / выкл
+  abilityCharges: Record<AbilityId, number>; // купленные доп. заряды (+N применений за заход)
+  adCooldowns: Partial<Record<AdId, number>>; // timestamp, до которого реклама на кулдауне
   runs: number;
   wins: number;
   best: number;
 }
+
+export type MusicMode = "auto" | "calm" | "off";
 
 const SAVE_KEY = "molnienosno.save.v3";
 
@@ -157,7 +194,9 @@ export function defaultSave(): SaveData {
     tutorialDone: false,
     reducedFx: false,
     musicVol: 0.8,
-    proceduralMusic: true,
+    musicMode: "auto",
+    abilityCharges: { hammer: 0, rod: 0, paint: 0, teleport: 0 },
+    adCooldowns: {},
     runs: 0,
     wins: 0,
     best: 0,
@@ -249,7 +288,20 @@ export function loadSave(): SaveData {
       tutorialDone: !!p.tutorialDone,
       reducedFx: !!p.reducedFx,
       musicVol: Math.min(1, Math.max(0, typeof p.musicVol === "number" ? p.musicVol : 0.8)),
-      proceduralMusic: p.proceduralMusic !== false,
+      // миграция со старого boolean-фла proceduralMusic
+      musicMode:
+        p.musicMode === "calm" || p.musicMode === "off"
+          ? p.musicMode
+          : (p as Partial<SaveData> & { proceduralMusic?: boolean }).proceduralMusic === false
+            ? "off"
+            : "auto",
+      abilityCharges: {
+        hammer: Math.min(Math.max(0, Number(p.abilityCharges?.hammer) || 0), MAX_CHARGES),
+        rod: Math.min(Math.max(0, Number(p.abilityCharges?.rod) || 0), MAX_CHARGES),
+        paint: Math.min(Math.max(0, Number(p.abilityCharges?.paint) || 0), MAX_CHARGES),
+        teleport: Math.min(Math.max(0, Number(p.abilityCharges?.teleport) || 0), MAX_CHARGES),
+      },
+      adCooldowns: p.adCooldowns && typeof p.adCooldowns === "object" ? p.adCooldowns : {},
       runs: Math.max(0, Number(p.runs) || 0),
       wins: Math.max(0, Number(p.wins) || 0),
       best: Math.max(0, Number(p.best) || 0),

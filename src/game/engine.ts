@@ -684,6 +684,20 @@ export class Engine {
     return steps;
   }
 
+  /**
+   * Карман: поставить сохранённую фигуру в клетку поля.
+   * Фигура, стоявшая там, возвращается (её можно положить обратно в карман).
+   */
+  pocketPlace(cell: Cell, piece: { color: number; kind: Kind }): { steps: Step[]; displaced: Piece | null } {
+    const target = this.grid[cell.r]?.[cell.c];
+    if (!target) return { steps: [], displaced: null };
+    const displaced = target;
+    this.grid[cell.r][cell.c] = mk(piece.color, piece.kind);
+    const steps: Step[] = [];
+    this.cascade(steps, cell);
+    return { steps, displaced };
+  }
+
   // ── обучающие доски (нулевой заход) ───────────────────
 
   /**

@@ -223,6 +223,15 @@ body {
   66% { opacity: 0.9; }
 }
 
+@keyframes eq {
+  from { transform: scaleY(0.25); }
+  to { transform: scaleY(1); }
+}
+@keyframes adbg {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 400% 50%; }
+}
+
 ::-webkit-scrollbar { width: 10px; }
 ::-webkit-scrollbar-track { background: #0a0f26; }
 ::-webkit-scrollbar-thumb { background: #2e3c74; border: 2px solid #0a0f26; }

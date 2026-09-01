@@ -1,19 +1,22 @@
 // Корень приложения: меню (копилка, кузница прокачки, заход), игра, настройки.
 import { useEffect, useState } from "react";
 import MatchGame, { AbilityIcon, type RunEnd, type RunInfo } from "./game/MatchGame";
-import { music, sfx, userTrack } from "./game/audio";
+import { music, playlist, sfx } from "./game/audio";
 import {
-  ABILITY_IDS,
   ABILITY_MAX_LVL,
+  MAX_CHARGES,
   MAX_MAGNET_LVL,
-  type AbilityId,
   MAX_MOVES_LVL,
+  MAX_POCKET_LVL,
   MAX_QUESTS_LVL,
   PROMO_CODE,
   PROMO_COINS,
   PROMO_MOVES,
+  AD_OPTIONS,
   abilityCost,
+  adCooldownUntil,
   baseMovesFor,
+  chargesUpgradeCost,
   coinMult,
   defaultSave,
   ensureQuests,
@@ -22,9 +25,15 @@ import {
   maxQuests,
   movesUpgradeCost,
   persistSave,
+  pocketSlots,
+  pocketUpgradeCost,
   questReward,
+  refillPocket,
   questUpgradeCost,
   targetFor,
+  type AbilityId,
+  type AdId,
+  type MusicMode,
   type SaveData,
 } from "./game/meta";
 import { GEM_COLORS } from "./game/core";
@@ -39,12 +48,16 @@ export default function App() {
   const [run, setRun] = useState<RunInfo | null>(null);
   const [runKey, setRunKey] = useState(0);
   const [muted, setMuted] = useState(sfx.isMuted());
+  // тик для перерисовки при изменении плейлиста
+  const [, setPlTick] = useState(0);
 
-  // при старте: подгружаем сохранённый пользовательский трек и настройки музыки
+  // при старте: подгружаем сохранённый плейлист и настройки музыки
   useEffect(() => {
-    void userTrack.init();
+    void playlist.init();
+    const un = playlist.onChange(() => setPlTick((t) => t + 1));
     music.setVolume(save.musicVol);
-    music.setProcedural(save.proceduralMusic);
+    music.setMode(save.musicMode);
+    return un;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -66,8 +79,10 @@ export default function App() {
     const bonus = save.pendingPromoMoves;
     const num = save.runs + 1;
     const moves = baseMovesFor(save.upMoves) + bonus;
-    update({ ...save, pendingPromoMoves: 0 });
-    setRun({ num, moves, target: targetFor(num), bonusMoves: bonus });
+    // дозаполняем карман до купленного числа слотов
+    const pocket = refillPocket(save.pocket, pocketSlots(save.upPocket));
+    update({ ...save, pendingPromoMoves: 0, pocket });
+    setRun({ num, moves, target: targetFor(num), bonusMoves: bonus, pocket });
     setRunKey((k) => k + 1);
     setScreen("game");
   };
@@ -96,6 +111,7 @@ export default function App() {
       quests: ensureQuests(r.quests, maxQuests(save.upQuests), r.questsDone),
       questsDone: r.questsDone,
       exotics: [...[...r.exotics].reverse(), ...save.exotics].slice(0, 50),
+      pocket: r.pocket ?? save.pocket,
     });
     setRun(null);
     setScreen("menu");
@@ -179,6 +195,7 @@ export default function App() {
             paint: save.upPaint,
             teleport: save.upTeleport,
           }}
+          abilityCharges={save.abilityCharges}
           reducedFx={save.reducedFx}
           muted={muted}
           onToggleMute={toggleMute}
@@ -196,29 +213,35 @@ export default function App() {
           save={save}
           muted={muted}
           onToggleMute={toggleMute}
-          onToggleProcedural={() => {
-            const on = !save.proceduralMusic;
-            update({ ...save, proceduralMusic: on });
-            music.setProcedural(on);
-            if (on) sfx.unlock();
+          onMusicMode={(m) => {
+            update({ ...save, musicMode: m });
+            music.setMode(m);
+            if (m !== "off") sfx.unlock();
             sfx.click();
           }}
           onMusicVolume={(v) => {
             update({ ...save, musicVol: v });
             music.setVolume(v);
           }}
-          onTrackFile={(f) => {
-            void userTrack.setFile(f).then(() => {
-              music.setProcedural(false);
-              sfx.unlock();
-              sfx.quest();
-            });
-          }}
-          onTrackRemove={() => {
-            void userTrack.remove().then(() => {
-              music.setProcedural(save.proceduralMusic);
-              sfx.click();
-            });
+          onAdWatched={(id) => {
+            const now = Date.now();
+            const next = { ...save, adCooldowns: { ...save.adCooldowns, [id]: now + (AD_OPTIONS.find((a) => a.id === id)?.cooldown ?? 60000) } };
+            if (id === "coins") next.coins = save.coins + 300;
+            if (id === "moves") next.pendingPromoMoves = save.pendingPromoMoves + 5;
+            if (id === "pocket") {
+              const slots = pocketSlots(save.upPocket);
+              if (save.pocket.length < slots) {
+                const star = Math.random() < 0.2;
+                const piece = star
+                  ? { color: Math.floor(Math.random() * 6), kind: "star" as const }
+                  : { color: Math.floor(Math.random() * 6), kind: (Math.random() < 0.5 ? "lineH" : "lineV") as "lineH" | "lineV" };
+                next.pocket = [...save.pocket, piece];
+              } else {
+                next.coins = save.coins + 150; // карман полон — компенсация монетами
+              }
+            }
+            update(next);
+            sfx.quest();
           }}
           onPromo={(code) => {
             const norm = code.trim().toLowerCase().replace(/["«»']/g, "");
@@ -669,10 +692,9 @@ function SettingsOverlay({
   save,
   muted,
   onToggleMute,
-  onToggleProcedural,
+  onMusicMode,
   onMusicVolume,
-  onTrackFile,
-  onTrackRemove,
+  onAdWatched,
   onPromo,
   onReset,
   onClose,
@@ -680,10 +702,9 @@ function SettingsOverlay({
   save: SaveData;
   muted: boolean;
   onToggleMute: () => void;
-  onToggleProcedural: () => void;
+  onMusicMode: (m: MusicMode) => void;
   onMusicVolume: (v: number) => void;
-  onTrackFile: (f: File) => void;
-  onTrackRemove: () => void;
+  onAdWatched: (id: AdId) => void;
   onPromo: (code: string) => { ok: boolean; msg: string };
   onReset: () => void;
   onClose: () => void;
@@ -691,7 +712,33 @@ function SettingsOverlay({
   const [code, setCode] = useState("");
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [armed, setArmed] = useState(false);
-  const [trackName, setTrackName] = useState(userTrack.active ? userTrack.name : "");
+  const [adPlaying, setAdPlaying] = useState<AdId | null>(null);
+  const [adLeft, setAdLeft] = useState(0);
+  const [urlInput, setUrlInput] = useState("");
+  const [, force] = useState(0);
+
+  // тик обратного отсчёта рекламы
+  useEffect(() => {
+    if (adPlaying === null) return;
+    const iv = setInterval(() => setAdLeft((v) => v - 0.1), 100);
+    return () => clearInterval(iv);
+  }, [adPlaying]);
+
+  useEffect(() => {
+    if (adPlaying !== null && adLeft <= 0) {
+      onAdWatched(adPlaying);
+      setAdPlaying(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adLeft, adPlaying]);
+
+  const startAd = (id: AdId): void => {
+    const opt = AD_OPTIONS.find((a) => a.id === id);
+    if (!opt) return;
+    setAdPlaying(id);
+    setAdLeft(opt.dur);
+    sfx.click();
+  };
 
   return (
     <div className="fixed inset-0 z-30 bg-[rgba(5,8,20,0.86)] flex items-center justify-center p-4">
@@ -718,21 +765,30 @@ function SettingsOverlay({
             </button>
           </section>
 
-          {/* музыка */}
+          {/* музыка: встроенный саундтрек */}
           <section className="mb-5 p-3.5 bg-panel border border-line cut-sm">
-            <div className="flex items-center justify-between mb-2.5">
-              <div>
-                <div className="font-disp text-sm text-snow">МУЗЫКА</div>
-                <div className="font-body text-[11px] text-dim">Саундтрек: спокойный слой сменяется глубоким по мере захода</div>
-              </div>
-              <button
-                onClick={onToggleProcedural}
-                className={`cut-sm px-4 py-2 font-disp text-sm ${save.proceduralMusic ? "btn-arcade" : "bg-panel2 border border-line text-dim"}`}
-              >
-                {save.proceduralMusic ? "ВКЛ" : "ВЫКЛ"}
-              </button>
+            <div className="font-disp text-sm text-snow mb-1">ВСТРОЕННЫЙ САУНДТРЕК</div>
+            <div className="font-body text-[11px] text-dim mb-2.5">
+              Синтезаторная музыка: спокойная мелодия в начале захода плавно перетекает в глубокую, когда поле раскаляется.
             </div>
-            <div className="flex items-center gap-3 mb-3">
+            <div className="flex items-center gap-2 mb-3">
+              {(
+                [
+                  { m: "auto" as MusicMode, label: "АВТО" },
+                  { m: "calm" as MusicMode, label: "СПОКОЙНАЯ" },
+                  { m: "off" as MusicMode, label: "ВЫКЛ" },
+                ]
+              ).map(({ m, label }) => (
+                <button
+                  key={m}
+                  onClick={() => onMusicMode(m)}
+                  className={`cut-sm px-4 py-2 font-disp text-xs ${save.musicMode === m ? "btn-arcade" : "bg-panel2 border border-line text-dim"}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-3">
               <span className="font-body text-[11px] text-dim shrink-0">ГРОМКОСТЬ</span>
               <input
                 type="range"
@@ -744,45 +800,132 @@ function SettingsOverlay({
               />
               <span className="font-disp text-xs text-snow tabnum w-10 text-right">{Math.round(save.musicVol * 100)}%</span>
             </div>
-            <div className="pt-2.5 border-t border-line">
-              <div className="font-body text-[11px] text-dim mb-2">
-                Своя музыка: загрузи аудио (mp3, ogg, wav) или видео — возьмём только аудиодорожку. Играет вместо саундтрека, запоминается между заходами.
-              </div>
-              <div className="flex items-center gap-2">
-                <label className="btn-cy cut-sm px-4 py-2 text-sm cursor-pointer">
-                  ВЫБРАТЬ ФАЙЛ
-                  <input
-                    type="file"
-                    accept="audio/*,video/*"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) {
-                        onTrackFile(f);
-                        setTrackName(f.name);
-                      }
-                      e.target.value = "";
-                    }}
-                  />
-                </label>
-                {trackName && (
-                  <>
-                    <span className="font-body text-[11px] text-grn truncate max-w-[180px]" title={trackName}>
-                      ♪ {trackName}
-                    </span>
-                    <button
-                      onClick={() => {
-                        onTrackRemove();
-                        setTrackName("");
-                      }}
-                      className="btn-ghost cut-sm px-3 py-2 text-xs"
-                    >
-                      УБРАТЬ
-                    </button>
-                  </>
-                )}
-              </div>
+          </section>
+
+          {/* музыка: мой плейлист */}
+          <section className="mb-5 p-3.5 bg-panel border border-line cut-sm">
+            <div className="flex items-baseline justify-between mb-1">
+              <div className="font-disp text-sm text-cy">МОЙ ПЛЕЙЛИСТ</div>
+              {playlist.active && (
+                <span className="font-body text-[10px] text-grn flex items-center gap-1.5">
+                  <Eq /> играет: {playlist.snapshot().name}
+                </span>
+              )}
             </div>
+            <div className="font-body text-[11px] text-dim mb-2.5">
+              Добавь аудио (mp3, ogg, wav) или видео — возьмём только аудиодорожку. Пока играет плейлист, встроенный саундтрек молчит. Хранится в этом браузере.
+            </div>
+
+            {playlist.tracks.length > 0 && (
+              <ul className="space-y-1.5 mb-3 max-h-44 overflow-auto pr-1">
+                {playlist.tracks.map((t, i) => {
+                  const isCur = playlist.active && playlist.current === i;
+                  return (
+                    <li key={t.id} className={`flex items-center gap-2.5 px-2.5 py-1.5 border cut-sm ${isCur ? "border-volt/70 bg-volt/5" : "border-line/60 bg-panel2"}`}>
+                      <button
+                        onClick={() => (isCur ? playlist.toggle() : playlist.playIdx(i))}
+                        className={`shrink-0 w-7 h-7 cut-sm flex items-center justify-center ${isCur ? "btn-arcade" : "btn-cy"}`}
+                        aria-label="играть"
+                      >
+                        {isCur && !playlist.el?.paused ? <PauseGlyph /> : <PlayGlyph />}
+                      </button>
+                      <span className={`flex-1 font-body text-[11px] truncate ${isCur ? "text-snow" : "text-dim"}`} title={t.name}>
+                        {t.name}
+                        <span className="ml-1.5 text-[9px] uppercase tracking-wider opacity-60">{t.kind === "file" ? "файл" : "ссылка"}</span>
+                      </span>
+                      <button onClick={() => playlist.remove(t.id)} className="btn-ghost cut-sm px-2 py-1 text-[10px] text-red2" aria-label="удалить">
+                        ✕
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+
+            {playlist.active && (
+              <div className="flex items-center justify-center gap-3 mb-3">
+                <button onClick={() => playlist.prev()} className="btn-ghost cut-sm px-3 py-1.5 text-sm" aria-label="назад">⏮</button>
+                <button onClick={() => playlist.toggle()} className="btn-arcade cut-sm px-4 py-1.5 text-sm" aria-label="пауза">
+                  {playlist.el?.paused ? "ИГРАТЬ" : "ПАУЗА"}
+                </button>
+                <button onClick={() => playlist.next()} className="btn-ghost cut-sm px-3 py-1.5 text-sm" aria-label="вперёд">⏭</button>
+                <button onClick={() => playlist.stop()} className="btn-ghost cut-sm px-3 py-1.5 text-[11px] text-red2">СТОП</button>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="btn-cy cut-sm px-4 py-2 text-xs cursor-pointer">
+                + ФАЙЛ
+                <input
+                  type="file"
+                  accept="audio/*,video/*"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files ?? []);
+                    files.forEach((f) => void playlist.addFile(f));
+                    if (files.length) sfx.quest();
+                    e.target.value = "";
+                  }}
+                />
+              </label>
+              <input
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                placeholder="https://…/track.mp3"
+                className="flex-1 min-w-[140px] bg-panel2 border border-line cut-sm px-3 py-2 font-body text-xs text-snow outline-none focus:border-line2 placeholder:text-dim/60"
+              />
+              <button
+                onClick={() => {
+                  const u = urlInput.trim();
+                  if (!/^https?:\/\//i.test(u)) return;
+                  playlist.addUrl(u);
+                  setUrlInput("");
+                  sfx.quest();
+                }}
+                className="btn-ghost cut-sm px-3 py-2 text-xs"
+              >
+                + ССЫЛКА
+              </button>
+            </div>
+          </section>
+
+          {/* реклама */}
+          <section className="mb-5 p-3.5 bg-panel border border-line cut-sm">
+            <div className="font-disp text-sm text-amb mb-1">РЕКЛАМА ЗА НАГРАДЫ</div>
+            <div className="font-body text-[11px] text-dim mb-2.5">
+              Посмотри короткий ролик — получи награду. Это симуляция: чтобы поставить настоящую рекламу (и зарабатывать), нужен аккаунт рекламной сети — об этом ниже.
+            </div>
+            <div className="grid gap-2">
+              {AD_OPTIONS.map((a) => {
+                const readyAt = adCooldownUntil(save, a.id);
+                const left = Math.max(0, Math.ceil((readyAt - Date.now()) / 1000));
+                const ready = left === 0;
+                return (
+                  <div key={a.id} className="flex items-center gap-3 px-2.5 py-2 bg-panel2 border border-line/60 cut-sm">
+                    <div className="flex-1 min-w-0">
+                      <div className="font-disp text-[11px] text-snow tracking-wide">{a.title}</div>
+                      <div className="font-body text-[10px] text-dim">{a.desc}</div>
+                    </div>
+                    {ready ? (
+                      <button onClick={() => startAd(a.id)} className="btn-arcade cut-sm px-4 py-2 text-xs shrink-0">
+                        СМОТРЕТЬ
+                      </button>
+                    ) : (
+                      <button onClick={() => force((v) => v + 1)} className="btn-ghost cut-sm px-4 py-2 text-xs shrink-0 text-dim tabnum">
+                        {left}с
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <button
+              onClick={() => force((v) => v + 1)}
+              className="mt-2 font-body text-[9px] text-dim/60 hover:text-dim"
+            >
+              обновить таймеры
+            </button>
           </section>
 
           {/* промокод */}
@@ -878,6 +1021,95 @@ function SettingsOverlay({
               </button>
             )}
           </section>
+        </div>
+      </div>
+
+      {adPlaying && (
+        <AdOverlay
+          ad={AD_OPTIONS.find((a) => a.id === adPlaying)!}
+          left={adLeft}
+          onSkip={() => {
+            setAdPlaying(null);
+            sfx.bad();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+// ── мини-компоненты плеера и рекламы ────────────────────
+function Eq() {
+  return (
+    <span className="inline-flex items-end gap-[2px] h-3" aria-hidden>
+      {[0, 1, 2].map((i) => (
+        <span
+          key={i}
+          className="w-[3px] bg-grn"
+          style={{ height: "100%", animation: `eq ${0.7 + i * 0.15}s ease-in-out ${i * 0.12}s infinite alternate`, transformOrigin: "bottom" }}
+        />
+      ))}
+    </span>
+  );
+}
+
+function PlayGlyph() {
+  return (
+    <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 fill-current" aria-hidden>
+      <polygon points="6,4 20,12 6,20" />
+    </svg>
+  );
+}
+function PauseGlyph() {
+  return (
+    <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 fill-current" aria-hidden>
+      <rect x="5" y="4" width="5" height="16" />
+      <rect x="14" y="4" width="5" height="16" />
+    </svg>
+  );
+}
+
+/** Фейковый рекламный ролик с обратным отсчётом */
+function AdOverlay({ ad, left, onSkip }: { ad: (typeof AD_OPTIONS)[number]; left: number; onSkip: () => void }) {
+  const total = ad.dur;
+  const pct = Math.min(100, Math.max(0, (left / total) * 100));
+  const done = left <= 0;
+  const slogans = [
+    "«ГРОМ-БАНК» — вклады под 300% годовых*",
+    "Чай «МОЛНИЯ» — худей, пока сверкает!",
+    "Курс «Стань магнитом монет за 3 дня»",
+    "Скидка 90% на всё. Почти навсегда.",
+  ];
+  const slogan = slogans[Math.floor((total - left) / 3) % slogans.length];
+  return (
+    <div className="fixed inset-0 z-50 bg-[rgba(3,5,14,0.95)] flex items-center justify-center p-4">
+      <div className="panel-frame cut w-[min(94vw,460px)]">
+        <div className="panel-in cut px-6 py-8 text-center">
+          <div className="font-body text-[9px] uppercase tracking-[0.3em] text-dim mb-4">реклама · симуляция</div>
+          <div
+            className="relative h-36 cut-sm mb-5 overflow-hidden flex items-center justify-center"
+            style={{ background: "linear-gradient(120deg,#3fa9ff,#b06bff,#ff5ed2,#ffe600,#3fa9ff)", backgroundSize: "400% 400%", animation: "adbg 4s linear infinite" }}
+          >
+            <BoltIcon className="w-16 h-16 bolt-jitter" />
+            <div className="absolute inset-0 flex items-center justify-center">
+              <span className="font-disp text-lg text-[#0a0f26] bg-[rgba(255,255,255,0.85)] px-3 py-1.5 cut-sm tracking-wide text-center">
+                {slogan}
+              </span>
+            </div>
+          </div>
+          <div className="font-disp text-sm text-snow mb-1 tracking-wide">
+            Награда: <span className="text-amb">{ad.title}</span>
+          </div>
+          <div className="h-2 cut-sm bg-panel border border-line overflow-hidden mb-4">
+            <div className="h-full transition-[width] duration-100" style={{ width: `${pct}%`, background: "linear-gradient(90deg,#ffb424,#ffe600)" }} />
+          </div>
+          {!done ? (
+            <button onClick={onSkip} className="btn-ghost cut-sm px-4 py-2 text-xs text-dim">
+              ПРОПУСТИТЬ (награда сгорит) · {Math.ceil(left)}с
+            </button>
+          ) : (
+            <div className="font-disp text-xs text-grn tracking-wide">НАГРАДА НАЧИСЛЕНА!</div>
+          )}
         </div>
       </div>
     </div>

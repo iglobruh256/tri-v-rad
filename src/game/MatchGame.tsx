@@ -45,6 +45,7 @@ import {
   usesFor,
   type AbilityId,
   type ExoticEntry,
+  type PocketPiece,
   type Quest,
 } from "./meta";
 
@@ -129,6 +130,7 @@ export interface RunInfo {
   target: number;
   bonusMoves: number; // промо-бонус, уже включён в moves
   tutorial?: boolean; // нулевой (обучающий) заход
+  pocket?: PocketPiece[]; // фигуры в кармане на начало захода
 }
 
 export interface RunEnd {
@@ -139,6 +141,7 @@ export interface RunEnd {
   questsDone: number;
   exotics: ExoticEntry[];
   tutorial?: boolean;
+  pocket?: PocketPiece[]; // остаток кармана
 }
 
 export interface AbilityLevels {
@@ -154,6 +157,7 @@ interface Props {
   questsDone: number;
   coinMultiplier: number;
   abilityLevels: AbilityLevels;
+  abilityCharges: Record<AbilityId, number>;
   reducedFx: boolean;
   muted: boolean;
   onToggleMute: () => void;
@@ -187,6 +191,7 @@ export default function MatchGame({
   questsDone: initialQuestsDone,
   coinMultiplier,
   abilityLevels,
+  abilityCharges,
   reducedFx,
   muted,
   onToggleMute,
@@ -207,10 +212,10 @@ export default function MatchGame({
   const [toolUi, setToolUi] = useState<ToolState>(null);
   const [cdsUi, setCdsUi] = useState<Record<AbilityId, number>>({ hammer: 0, rod: 0, paint: 0, teleport: 0 });
   const [usesUi, setUsesUi] = useState<Record<AbilityId, number>>({
-    hammer: usesFor(abilityLevels.hammer),
-    rod: usesFor(abilityLevels.rod),
-    paint: usesFor(abilityLevels.paint),
-    teleport: usesFor(abilityLevels.teleport),
+    hammer: usesFor(abilityLevels.hammer) + (abilityCharges.hammer ?? 0),
+    rod: usesFor(abilityLevels.rod) + (abilityCharges.rod ?? 0),
+    paint: usesFor(abilityLevels.paint) + (abilityCharges.paint ?? 0),
+    teleport: usesFor(abilityLevels.teleport) + (abilityCharges.teleport ?? 0),
   });
   const [tutStageUi, setTutStageUi] = useState(0);
   const [glitchPhase, setGlitchPhase] = useState(-1);
@@ -235,19 +240,22 @@ export default function MatchGame({
     levelScore: 0,
     target: run.target,
     targetHit: false,
-    // способности: КД в ходах + лимит применений за заход (= уровню)
+    // способности: КД в ходах + лимит применений за заход (уровень + купленные заряды)
     cds: { hammer: 0, rod: 0, paint: 0, teleport: 0 } as Record<AbilityId, number>,
     uses: {
-      hammer: usesFor(abilityLevels.hammer),
-      rod: usesFor(abilityLevels.rod),
-      paint: usesFor(abilityLevels.paint),
-      teleport: usesFor(abilityLevels.teleport),
+      hammer: usesFor(abilityLevels.hammer) + (abilityCharges.hammer ?? 0),
+      rod: usesFor(abilityLevels.rod) + (abilityCharges.rod ?? 0),
+      paint: usesFor(abilityLevels.paint) + (abilityCharges.paint ?? 0),
+      teleport: usesFor(abilityLevels.teleport) + (abilityCharges.teleport ?? 0),
     } as Record<AbilityId, number>,
     lvls: { ...abilityLevels },
     hammerShape: "single" as HammerShape,
     rodDir: "h" as "h" | "v",
     paintColor: null as number | null,
     teleSrc: null as Cell | null,
+    // карман телепорта: сохранённые фигуры, ставятся БЕЗ кулдауна
+    pocket: [...(run.pocket ?? [])] as PocketPiece[],
+    pocketSel: null as number | null,
     // обучение
     tutStage: 0,
     tutStar: null as Cell | null,
@@ -441,6 +449,7 @@ export default function MatchGame({
       questsDone: s.questsDone,
       exotics: [...s.exoticsRun],
       tutorial: !!run.tutorial,
+      pocket: s.pocket.filter(Boolean),
     };
     setTimeout(() => setResult(s.pendingResult), 950);
   };
@@ -687,6 +696,42 @@ export default function MatchGame({
   };
 
   const bumpCds = (): void => setCdsUi({ ...st.current.cds });
+
+  const [pocketUi, setPocketUi] = useState<PocketPiece[]>([...(run.pocket ?? [])]);
+
+  const syncPocket = (): void => setPocketUi([...st.current.pocket]);
+
+  // ── карман: поставить фигуру на поле БЕЗ кулдауна ─────
+  const usePocketOn = (cell: Cell): void => {
+    const s = st.current;
+    if (s.pocketSel === null || s.anim || s.queue.length || s.finished || s.glitch) return;
+    const idx = s.pocketSel;
+    const piece = s.pocket[idx];
+    if (!piece) {
+      s.pocketSel = null;
+      return;
+    }
+    const { steps, displaced } = s.engine.pocketPlace(cell, piece);
+    // фигура с поля возвращается в карман (на освободившееся место)
+    s.pocket[idx] = displaced ? { color: displaced.color, kind: displaced.kind } : null as unknown as PocketPiece;
+    if (!displaced) s.pocket.splice(idx, 1);
+    s.pocketSel = null;
+    syncPocket();
+    s.selected = null;
+    sfx.beam();
+    s.shake = Math.max(s.shake, 5);
+    burst(cell.r, cell.c, GEM_COLORS[piece.color]?.base ?? "#ffffff", 12, 3.6);
+    if (steps.length) queueSteps(steps);
+  };
+
+  const selectPocket = (i: number): void => {
+    const s = st.current;
+    if (!s.pocket[i] || s.anim || s.queue.length || s.finished || paused || result) return;
+    s.pocketSel = s.pocketSel === i ? null : i;
+    s.tool = null;
+    setToolUi(null);
+    sfx.select();
+  };
 
   // ── обучение (нулевой заход) ──────────────────────────
   // Этапы 0..3 — фиксированные свапы, 4 — звезда с любой соседней, 5 — две звезды.
@@ -1007,6 +1052,10 @@ export default function MatchGame({
     if (!cell) return;
     const s = st.current;
     if (s.anim || s.queue.length) return;
+    if (s.pocketSel !== null) {
+      usePocketOn(cell);
+      return;
+    }
     if (s.tool) {
       useAbilityOn(cell);
       return;
@@ -1771,6 +1820,35 @@ export default function MatchGame({
                 Усилители не тратят ход, но уходят в перезарядку в ходах. Каждый твой свап заряжает их на 1.
               </div>
             </div>
+
+            {pocketUi.length > 0 && (
+              <div>
+                <div className="font-disp text-[11px] tracking-widest text-mag px-1 mb-1.5">КАРМАН</div>
+                <div className="panel-frame cut-sm">
+                  <div className="panel-in cut-sm px-2.5 py-2.5">
+                    <div className="flex gap-2 flex-wrap">
+                      {pocketUi.map((p, i) => (
+                        <button
+                          key={i}
+                          onClick={() => selectPocket(i)}
+                          className={`relative w-12 h-12 cut-sm border-2 transition ${
+                            st.current.pocketSel === i ? "border-volt scale-110" : "border-line hover:border-line2"
+                          }`}
+                          title="Поставить на поле (без кулдауна)"
+                        >
+                          <PocketGlyph piece={p} size={40} />
+                        </button>
+                      ))}
+                    </div>
+                    <div className="mt-2 text-[10px] font-body text-dim leading-snug">
+                      {st.current.pocketSel !== null
+                        ? "Теперь кликни клетку на поле"
+                        : "Фигуры из кармана ставятся без перезарядки"}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
           </aside>
         )}
       </div>
@@ -2127,6 +2205,42 @@ function ArsenalRow({ kind, label }: { kind: Kind; label: string }) {
       </svg>
       <span>{label}</span>
     </li>
+  );
+}
+
+/** Миниатюра фигуры для кармана */
+function PocketGlyph({ piece, size = 40 }: { piece: PocketPiece; size?: number }) {
+  const g = GEM_COLORS[piece.color] ?? GEM_COLORS[0];
+  return (
+    <svg width={size} height={size} viewBox="0 0 48 48" aria-hidden>
+      <defs>
+        <linearGradient id={`pk-${piece.color}-${piece.kind}`} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor={g.light} />
+          <stop offset="0.42" stopColor={g.base} />
+          <stop offset="1" stopColor={g.dark} />
+        </linearGradient>
+      </defs>
+      {piece.kind === "star" ? (
+        <polygon
+          points="24,4 30.2,16.5 44,18.5 34,28.3 36.4,42 24,35.5 11.6,42 14,28.3 4,18.5 17.8,16.5"
+          fill="#ffd64d"
+          stroke="#fff6c9"
+          strokeWidth="1.4"
+        />
+      ) : (
+        <>
+          <rect x="8" y="8" width="32" height="32" rx="9" fill={`url(#pk-${piece.color}-${piece.kind})`} stroke="rgba(255,255,255,0.4)" strokeWidth="1.4" />
+          <g transform="translate(12,12)">
+            {(piece.kind === "lineV" || piece.kind === "cross") && (
+              <polygon points="13,2 3,14 12,14 11,22 21,10 12,10" fill="#fff7cf" stroke="#e0a800" strokeWidth="0.9" />
+            )}
+            {(piece.kind === "lineH" || piece.kind === "cross") && (
+              <polygon points="13,2 3,14 12,14 11,22 21,10 12,10" transform="rotate(90 12 12)" fill="#fff7cf" stroke="#e0a800" strokeWidth="0.9" />
+            )}
+          </g>
+        </>
+      )}
+    </svg>
   );
 }
 

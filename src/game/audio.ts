@@ -1,12 +1,13 @@
-// Звук и музыка: все эффекты генерируются на лету через WebAudio.
-// Музыка — два процедурных слоя (спокойный / глубокий) с плавным кроссфейдом,
-// либо пользовательский трек (аудио- или видеофайл), хранится в IndexedDB.
+// Звук и музыка: эффекты — WebAudio-синтез; музыка — два слоя (спокойный/глубокий)
+// с плавным кроссфейдом ИЛИ пользовательский плейлист (файлы/ссылки, IndexedDB).
+
+import type { MusicMode } from "./meta";
 
 const MUTE_KEY = "molnienosno.muted";
 
 let ctx: AudioContext | null = null;
-let master: GainNode | null = null; // общие эффекты
-let musicMaster: GainNode | null = null; // музыка
+let master: GainNode | null = null;
+let musicMaster: GainNode | null = null;
 let muted = false;
 
 try {
@@ -26,7 +27,7 @@ function ensure(): AudioContext | null {
       master.gain.value = muted ? 0 : 0.5;
       master.connect(ctx.destination);
       musicMaster = ctx.createGain();
-      musicMaster.gain.value = muted ? 0 : 0.8;
+      musicMaster.gain.value = muted ? 0 : 0.8 * musicVol * (ducked ? 0.25 : 1);
       musicMaster.connect(ctx.destination);
     }
     if (ctx.state === "suspended") void ctx.resume();
@@ -90,10 +91,7 @@ function noise(dur = 0.2, vol = 0.16, delay = 0, cutoff = 1400): void {
 export const sfx = {
   unlock(): void {
     ensure();
-    // первый пользовательский жест — запускаем процедурную музыку,
-    // если включена и не перебито пользовательским треком
-    if (proceduralOn) musicEnsureRunning();
-    if (userTrack.active && userTrack.el) void userTrack.el.play().catch(() => undefined);
+    musicKick();
   },
   isMuted(): boolean {
     return muted;
@@ -107,7 +105,7 @@ export const sfx = {
     }
     if (master) master.gain.value = m ? 0 : 0.5;
     if (musicMaster) musicMaster.gain.value = m ? 0 : 0.8 * musicVol * (ducked ? 0.25 : 1);
-    userTrack.applyVolume();
+    playlist.applyVolume();
   },
 
   click(): void {
@@ -177,15 +175,17 @@ export const sfx = {
   },
 };
 
-// ── процедурная музыка ──────────────────────────────────
-// Ла-минор: два слоя. calm — мягкие пэды и редкие арпеджио,
-// hot — бас, плотные арпеджио и хэты. Кроссфейд по интенсивности.
+// ── встроенная процедурная музыка (2 слоя) ──────────────
+// Спокойный слой — ля-минор: мягкие пэды и колокольчики.
+// Глубокий слой — ре-минор: другая гармония, драйвовый бас, арпеджио, хэты.
 const A_MINOR = [220.0, 261.63, 329.63, 440.0, 523.25, 659.25];
-const BASS = [110.0, 130.81, 164.81, 196.0];
+const AM_BASS = [110.0, 130.81, 164.81, 196.0];
+const D_MINOR = [146.83, 174.61, 220.0, 293.66, 349.23, 440.0];
+const DM_BASS = [73.42, 87.31, 110.0, 98.0];
 
 let musicVol = 0.8;
 let ducked = false;
-let proceduralOn = true;
+let musicMode: MusicMode = "auto";
 
 const mus = {
   running: false,
@@ -201,7 +201,6 @@ const mus = {
 function musicTick(): void {
   const c = ensure();
   if (!c || !mus.gCalm || !mus.gHot) return;
-  // плавное приближение интенсивности
   mus.intensity += (mus.target - mus.intensity) * 0.02;
   const x = mus.intensity;
   const now = c.currentTime;
@@ -209,33 +208,26 @@ function musicTick(): void {
   mus.gHot.gain.setTargetAtTime(x * 0.62, now, 0.8);
 
   const bpm = 82 + x * 56;
-  const spb = 60 / bpm; // секунда на долю
+  const spb = 60 / bpm;
   const sixteenth = spb / 4;
 
   while (mus.nextTime < now + 0.3) {
     const s = mus.step;
     const t = mus.nextTime;
 
-    // ─ спокойный слой: пэд раз в 2 такта + редкие колокольчики
+    // ─ спокойный слой (ля-минор)
     if (s % 32 === 0) {
-      const root = BASS[(Math.floor(s / 32) % 2) as number];
-      [2, 4].forEach((semi, i) => {
-        padNote(root * (semi === 2 ? 2 : 3), t, spb * 7.5, 0.05 + i * 0.01);
-      });
-      padNote(root * 2, t, spb * 7.5, 0.055);
+      const root = AM_BASS[Math.floor(s / 32) % AM_BASS.length];
+      padNote(root * 2, t, spb * 7.5, 0.05);
+      padNote(root * 3, t, spb * 7.5, 0.042);
     }
-    if (s % 8 === 4 && Math.random() < 0.75) {
-      const n = A_MINOR[Math.floor(Math.random() * A_MINOR.length)] * 2;
-      pluck(n, t, 0.045);
-    }
+    if (s % 8 === 4 && Math.random() < 0.7) pluck(A_MINOR[Math.floor(Math.random() * A_MINOR.length)] * 2, t, 0.045, "calm");
 
-    // ─ глубокий слой: бас, восьмые арпеджио, хэты
-    if (s % 4 === 0) {
-      bassNote(BASS[Math.floor(s / 8) % BASS.length], t, sixteenth * 3.4);
-    }
+    // ─ глубокий слой (ре-минор)
+    if (s % 4 === 0) bassNote(DM_BASS[Math.floor(s / 8) % DM_BASS.length], t, sixteenth * 3.4);
     if (s % 2 === 0) {
-      const idx = (s / 2) % A_MINOR.length;
-      pluck(A_MINOR[idx] * (s % 16 < 8 ? 1 : 2), t, 0.05);
+      const idx = (s / 2) % D_MINOR.length;
+      pluck(D_MINOR[idx] * (s % 16 < 8 ? 1 : 2), t, 0.05, "hot");
     }
     if (s % 2 === 1) hat(t, x > 0.6 ? 0.05 : 0.03);
     if (s % 16 === 0) kick(t);
@@ -247,7 +239,7 @@ function musicTick(): void {
 
 function padNote(f: number, t: number, dur: number, vol: number): void {
   const c = ctx;
-  if (!c || !mus.gCalm || !musicMaster) return;
+  if (!c || !mus.gCalm) return;
   const o = c.createOscillator();
   o.type = "triangle";
   o.frequency.value = f;
@@ -266,7 +258,7 @@ function padNote(f: number, t: number, dur: number, vol: number): void {
   o.stop(t + dur + 0.1);
 }
 
-function pluck(f: number, t: number, vol: number): void {
+function pluck(f: number, t: number, vol: number, layer: "calm" | "hot"): void {
   const c = ctx;
   if (!c || !mus.gCalm || !mus.gHot) return;
   const o = c.createOscillator();
@@ -277,8 +269,7 @@ function pluck(f: number, t: number, vol: number): void {
   g.gain.linearRampToValueAtTime(vol, t + 0.015);
   g.gain.exponentialRampToValueAtTime(0.0001, t + 0.5);
   o.connect(g);
-  g.connect(mus.gCalm);
-  g.connect(mus.gHot);
+  g.connect(layer === "calm" ? mus.gCalm : mus.gHot);
   o.start(t);
   o.stop(t + 0.6);
 }
@@ -339,7 +330,45 @@ function kick(t: number): void {
   o.stop(t + 0.2);
 }
 
-// ── пользовательский трек (IndexedDB) ───────────────────
+function musicEnsureRunning(): void {
+  const c = ensure();
+  if (!c || !musicMaster || mus.running) return;
+  if (!mus.gCalm) {
+    mus.gCalm = c.createGain();
+    mus.gCalm.gain.value = 0.5;
+    mus.gCalm.connect(musicMaster);
+    mus.gHot = c.createGain();
+    mus.gHot.gain.value = 0;
+    mus.gHot.connect(musicMaster);
+  }
+  mus.nextTime = c.currentTime + 0.06;
+  mus.step = 0;
+  mus.running = true;
+  mus.timer = setInterval(musicTick, 90);
+}
+
+function musicApplyMode(): void {
+  // встроенная музыка играет, только если режим не «выкл» и не играет плейлист
+  const want = musicMode !== "off" && !playlist.active;
+  if (want) musicEnsureRunning();
+  else if (mus.running && mus.timer) {
+    clearInterval(mus.timer);
+    mus.timer = null;
+    mus.running = false;
+    if (mus.gCalm) mus.gCalm.gain.value = 0;
+    if (mus.gHot) mus.gHot.gain.value = 0;
+  }
+}
+
+function musicVolSafe(): void {
+  if (musicMaster) musicMaster.gain.value = muted ? 0 : musicVol;
+}
+
+function musicKick(): void {
+  musicApplyMode();
+}
+
+// ── плейлист пользователя (IndexedDB) ───────────────────
 const DB_NAME = "molnienosno-media";
 const STORE = "files";
 
@@ -388,11 +417,11 @@ async function idbGet<T>(key: string): Promise<T | null> {
 async function idbDel(key: string): Promise<void> {
   try {
     const db = await openDB();
-    await new Promise<void>((res) => {
+    await new Promise<void>((res, rej) => {
       const tx = db.transaction(STORE, "readwrite");
       tx.objectStore(STORE).delete(key);
       tx.oncomplete = () => res();
-      tx.onerror = () => res();
+      tx.onerror = () => rej(tx.error);
     });
     db.close();
   } catch {
@@ -400,117 +429,163 @@ async function idbDel(key: string): Promise<void> {
   }
 }
 
-export const userTrack = {
-  el: null as HTMLMediaElement | null,
-  url: "",
-  name: "",
+export interface TrackMeta {
+  id: string;
+  name: string;
+  kind: "file" | "url";
+}
+
+interface StoredTrack {
+  id: string;
+  name: string;
+  kind: "file" | "url";
+  blob?: Blob;
+  url?: string;
+}
+
+export const playlist = {
+  tracks: [] as StoredTrack[],
+  current: -1,
   active: false,
+  el: null as HTMLMediaElement | null,
+  listeners: new Set<() => void>(),
+
+  onChange(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  },
+  emit(): void {
+    this.listeners.forEach((fn) => fn());
+  },
 
   applyVolume(): void {
     if (this.el) this.el.volume = muted ? 0 : musicVol * (ducked ? 0.25 : 1);
   },
 
-  /** Загрузка сохранённого трека при старте приложения */
   async init(): Promise<void> {
-    const rec = await idbGet<{ name: string; type: string; blob: Blob }>("track");
-    if (rec && rec.blob) this.attach(rec.blob, rec.name, false);
+    const rec = await idbGet<StoredTrack[]>("playlist");
+    if (Array.isArray(rec)) this.tracks = rec;
+    this.emit();
   },
 
-  attach(blob: Blob, name: string, remember: boolean): void {
-    this.detach();
-    // и для аудио-, и для видеофайлов берём элемент <video> — он играет
-    // и mp3/wav/ogg, и извлекает аудиодорожку из mp4/webm
+  persist(): void {
+    void idbPut("playlist", this.tracks.map(({ blob, ...rest }) => (rest.kind === "url" ? rest : { ...rest, blob })));
+  },
+
+  snapshot(): { tracks: TrackMeta[]; current: number; active: boolean; name: string } {
+    return {
+      tracks: this.tracks.map(({ id, name, kind }) => ({ id, name, kind })),
+      current: this.current,
+      active: this.active,
+      name: this.active && this.current >= 0 ? this.tracks[this.current]?.name ?? "" : "",
+    };
+  },
+
+  async addFile(f: File): Promise<void> {
+    this.tracks.push({ id: `f-${Date.now()}-${Math.floor(Math.random() * 1e5)}`, name: f.name, kind: "file", blob: f });
+    this.persist();
+    this.emit();
+  },
+
+  addUrl(url: string, name?: string): void {
+    const label = name?.trim() || url.split("/").pop()?.split("?")[0] || "трек по ссылке";
+    this.tracks.push({ id: `u-${Date.now()}-${Math.floor(Math.random() * 1e5)}`, name: label, kind: "url", url });
+    this.persist();
+    this.emit();
+  },
+
+  playIdx(i: number): void {
+    if (i < 0 || i >= this.tracks.length) return;
+    this.stopEl();
+    const tr = this.tracks[i];
+    const src = tr.kind === "url" ? tr.url! : URL.createObjectURL(tr.blob as Blob);
     const el = document.createElement("video");
-    el.src = URL.createObjectURL(blob);
+    el.src = src;
     el.loop = true;
     el.style.display = "none";
     el.playsInline = true;
     document.body.appendChild(el);
     this.el = el;
-    this.url = el.src;
-    this.name = name;
+    this.current = i;
     this.active = true;
     this.applyVolume();
-    void el.play().catch(() => {
-      /* стартанёт после жеста */
-    });
-    if (remember) void idbPut("track", { name, type: blob.type, blob });
-    musicSetProcedural(false);
+    void el.play().catch(() => undefined);
+    musicApplyMode(); // приглушить встроенную
+    this.emit();
   },
 
-  async setFile(file: File): Promise<void> {
-    this.attach(file, file.name, true);
+  playId(id: string): void {
+    const i = this.tracks.findIndex((t) => t.id === id);
+    if (i >= 0) this.playIdx(i);
   },
 
-  detach(): void {
+  toggle(): void {
+    if (!this.el) return;
+    if (this.el.paused) void this.el.play().catch(() => undefined);
+    else this.el.pause();
+    this.emit();
+  },
+
+  next(): void {
+    if (!this.tracks.length) return;
+    this.playIdx((this.current + 1) % this.tracks.length);
+  },
+  prev(): void {
+    if (!this.tracks.length) return;
+    this.playIdx((this.current - 1 + this.tracks.length) % this.tracks.length);
+  },
+
+  stopEl(): void {
     if (this.el) {
       this.el.pause();
-      URL.revokeObjectURL(this.url);
       this.el.remove();
       this.el = null;
     }
     this.active = false;
-    this.name = "";
+    this.current = -1;
   },
 
-  async remove(): Promise<void> {
-    this.detach();
-    await idbDel("track");
+  stop(): void {
+    this.stopEl();
+    musicApplyMode();
+    this.emit();
+  },
+
+  remove(id: string): void {
+    const i = this.tracks.findIndex((t) => t.id === id);
+    if (i < 0) return;
+    const wasCurrent = i === this.current;
+    this.tracks.splice(i, 1);
+    if (wasCurrent) this.stopEl();
+    else if (i < this.current) this.current -= 1;
+    this.persist();
+    if (wasCurrent) musicApplyMode();
+    this.emit();
   },
 };
 
-function musicSetProcedural(on: boolean): void {
-  proceduralOn = on && !userTrack.active;
-  if (proceduralOn) musicEnsureRunning();
-}
-
-function musicEnsureRunning(): void {
-  const c = ensure();
-  if (!c || !musicMaster || mus.running) return;
-  if (!mus.gCalm) {
-    mus.gCalm = c.createGain();
-    mus.gCalm.gain.value = 0.5;
-    mus.gCalm.connect(musicMaster);
-    mus.gHot = c.createGain();
-    mus.gHot.gain.value = 0;
-    mus.gHot.connect(musicMaster);
-  }
-  mus.nextTime = c.currentTime + 0.06;
-  mus.step = 0;
-  mus.running = true;
-  mus.timer = setInterval(musicTick, 90);
-}
-
-/** Публичное API музыки */
+// ── публичное API встроенной музыки ─────────────────────
 export const music = {
-  /** вызвать после первого пользовательского жеста */
-  unlock(on: boolean): void {
+  setMode(m: MusicMode): void {
+    musicMode = m;
     musicVolSafe();
-    proceduralOn = on && !userTrack.active;
-    if (proceduralOn) musicEnsureRunning();
+    musicApplyMode();
   },
-  /** 0 — спокойно (меню/начало захода), 1 — глубоко (заход разогнался) */
+  /** 0 — спокойно, 1 — глубоко (в режиме «calm» игнорируется) */
   setIntensity(x: number): void {
-    mus.target = Math.min(1, Math.max(0, x));
+    mus.target = musicMode === "calm" ? 0 : Math.min(1, Math.max(0, x));
   },
   setVolume(v: number): void {
     musicVol = Math.min(1, Math.max(0, v));
     musicVolSafe();
-    userTrack.applyVolume();
+    playlist.applyVolume();
   },
   setDucked(d: boolean): void {
     ducked = d;
     musicVolSafe();
-    userTrack.applyVolume();
+    playlist.applyVolume();
   },
-  setProcedural(on: boolean): void {
-    musicSetProcedural(on);
-  },
-  isProcedural(): boolean {
-    return proceduralOn;
+  isBuiltinPlaying(): boolean {
+    return mus.running && musicMode !== "off" && !playlist.active;
   },
 };
-
-function musicVolSafe(): void {
-  if (musicMaster) musicMaster.gain.value = muted ? 0 : musicVol;
-}
